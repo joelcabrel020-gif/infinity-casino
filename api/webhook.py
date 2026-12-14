@@ -1,16 +1,18 @@
 """
-♾️ INFINITY CASINO — bot Telegram de casino virtuel (monnaie fictive uniquement)
+👑 AURUM CASINO — bot Telegram de casino virtuel (monnaie fictive uniquement)
 Fichier unique pour Vercel : api/webhook.py
 
 Sommaire :
   1. Configuration            6. Règles : slots / roulette / blackjack
   2. Base de données          7. Interface (textes et boutons)
-  3. Niveaux et VIP           8. Parties (slots, pile ou face, dés, roulette, blackjack)
-  4. Client Telegram          9. Commandes du compte
-  5. Portefeuille            10. Admin, aiguillage et point d'entrée Vercel
+  3. Niveaux et VIP           8. Graphismes (images et animations)
+  4. Client Telegram          9. Parties (slots, pile ou face, dés, roulette, blackjack)
+  5. Portefeuille            10. Commandes du compte
+                             11. Admin, aiguillage et point d'entrée Vercel
 """
 import difflib
 import hmac
+import io
 import json
 import math
 import os
@@ -27,6 +29,7 @@ from http.server import BaseHTTPRequestHandler
 from zoneinfo import ZoneInfo
 
 import psycopg
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -222,8 +225,11 @@ def tg_edit(chat_id, msg_id, text, kbd=None):
             disable_web_page_preview=True, reply_markup=kbd or {"inline_keyboard": []},
         )
     except TelegramError as e:
-        if "not modified" in str(e):
+        msg = str(e)
+        if "not modified" in msg:
             return None
+        if "no text in the message" in msg:      # le message est une photo/animation : on change sa légende
+            return tg_edit_caption(chat_id, msg_id, text, kbd)
         raise
 
 
@@ -263,6 +269,74 @@ def tg_bot_username():
         except TelegramError:
             return ""
     return _me["u"]
+
+
+def tg_upload(method, fields, files):
+    """Envoi de fichiers (images, animations) à Telegram."""
+    boundary = "----aurum" + os.urandom(8).hex()
+    body = bytearray()
+    for k, v in fields.items():
+        body += ('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n' % (boundary, k, v)).encode()
+    for name, (filename, data, ctype) in files.items():
+        body += ('--%s\r\nContent-Disposition: form-data; name="%s"; filename="%s"\r\nContent-Type: %s\r\n\r\n'
+                 % (boundary, name, filename, ctype)).encode()
+        body += data + b"\r\n"
+    body += ("--%s--\r\n" % boundary).encode()
+    url = "https://api.telegram.org/bot%s/%s" % (BOT_TOKEN, method)
+    req = urllib.request.Request(url, data=bytes(body),
+                                 headers={"Content-Type": "multipart/form-data; boundary=" + boundary})
+    try:
+        with urllib.request.urlopen(req, timeout=40) as r:
+            res = json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            res = json.loads(e.read() or b"{}")
+        except ValueError:
+            res = {}
+    if not res.get("ok"):
+        raise TelegramError("%s: %s" % (method, res.get("description")))
+    return res["result"]
+
+
+def _tg_reply_fields(chat_id, caption, kbd, reply_to):
+    f = {"chat_id": str(chat_id), "caption": caption, "parse_mode": "HTML"}
+    if kbd:
+        f["reply_markup"] = json.dumps(kbd)
+    if reply_to:
+        f["reply_parameters"] = json.dumps({"message_id": reply_to, "allow_sending_without_reply": True})
+    return f
+
+
+def tg_send_photo(chat_id, png, caption, kbd=None, reply_to=None):
+    return tg_upload("sendPhoto", _tg_reply_fields(chat_id, caption, kbd, reply_to), {"photo": ("aurum.png", png, "image/png")})
+
+
+def tg_send_animation(chat_id, gif, caption, size, kbd=None, reply_to=None):
+    f = _tg_reply_fields(chat_id, caption, kbd, reply_to)
+    f["width"], f["height"] = str(size), str(size)
+    return tg_upload("sendAnimation", f, {"animation": ("aurum.gif", gif, "image/gif")})
+
+
+def tg_edit_photo(chat_id, msg_id, png, caption, kbd=None):
+    media = {"type": "photo", "media": "attach://photo", "caption": caption, "parse_mode": "HTML"}
+    f = {"chat_id": str(chat_id), "message_id": str(msg_id), "media": json.dumps(media),
+         "reply_markup": json.dumps(kbd or {"inline_keyboard": []})}
+    try:
+        return tg_upload("editMessageMedia", f, {"photo": ("aurum.png", png, "image/png")})
+    except TelegramError as e:
+        if "not modified" in str(e):
+            return None
+        raise
+
+
+def tg_edit_caption(chat_id, msg_id, caption, kbd=None):
+    try:
+        return tg_call("editMessageCaption", chat_id=chat_id, message_id=msg_id, caption=caption, parse_mode="HTML",
+                    reply_markup=kbd or {"inline_keyboard": []})
+    except TelegramError as e:
+        if "not modified" in str(e):
+            return None
+        raise
 
 
 # ======================================================================
@@ -352,12 +426,12 @@ def precheck(conn, uid, game, bet):
     if not cfg["enabled"]:
         return "🚧 Ce jeu est fermé pour le moment."
     if bet < cfg["min"] or bet > cfg["max"]:
-        return "Mise autorisée : %s à %s IC." % (fmt(cfg["min"]), fmt(cfg["max"]))
+        return "Mise autorisée : %s à %s AC." % (fmt(cfg["min"]), fmt(cfg["max"]))
     u = get_user(conn, uid)
     if not u or u["banned"]:
         return "⛔ Ton accès au casino est suspendu."
     if u["balance"] < bet:
-        return "💸 Solde insuffisant (%s IC)." % fmt(u["balance"])
+        return "💸 Solde insuffisant (%s AC)." % fmt(u["balance"])
     return None
 
 
@@ -599,7 +673,7 @@ def bj_payout(bet, player, dealer, doubled_bet=None):
 # ======================================================================
 
 LINE = "━━━━━━━━━━━━━━"
-BRAND = "♾️ <b>INFINITY CASINO</b>"
+BRAND = "👑 <b>AURUM CASINO</b>"
 
 
 def uname(u):
@@ -645,8 +719,8 @@ def welcome_text(u, start_balance):
     return (
         "%s\n%s\n"
         "Bienvenue %s ! 🎩\n\n"
-        "Ici, on joue avec les <b>Infinity Coins (IC)</b>, une monnaie 100 %% virtuelle.\n"
-        "🎁 Capital de départ : <b>%s IC</b>\n\n"
+        "Ici, on joue avec les <b>Aurum Coins (AC)</b>, une monnaie 100 %% virtuelle.\n"
+        "🎁 Capital de départ : <b>%s AC</b>\n\n"
         "Gagne des pièces, monte en niveau, grimpe dans le classement et décroche le jackpot.\n"
         "👇 Choisis une option :"
     ) % (BRAND, LINE, mention(u), fmt(start_balance))
@@ -682,8 +756,8 @@ def _short(a):
 
 def bet_prompt(game, u, bal, cfg):
     return (
-        "%s <b>%s</b>\n%s\n👤 %s\n💰 Solde : <b>%s IC</b>\n"
-        "Mise : %s – %s IC\n\n👇 Choisis ta mise (ou tape <code>/%s 500</code>)"
+        "%s <b>%s</b>\n%s\n👤 %s\n💰 Solde : <b>%s AC</b>\n"
+        "Mise : %s – %s AC\n\n👇 Choisis ta mise (ou tape <code>/%s 500</code>)"
     ) % (cfg["emoji"], cfg["label"].upper(), LINE, mention(u), fmt(bal), fmt(cfg["min"]),
          fmt(cfg["max"]), COMMAND_NAME[game])
 
@@ -704,12 +778,12 @@ def after_game_kb(game, uid, bet, balance):
 def result_lines(bet, payout, balance):
     net = payout - bet
     if net > 0:
-        head = "✅ <b>GAGNÉ +%s IC</b>" % fmt(net)
+        head = "✅ <b>GAGNÉ +%s AC</b>" % fmt(net)
     elif net == 0:
         head = "🤝 <b>Mise remboursée</b>"
     else:
-        head = "❌ <b>Perdu -%s IC</b>" % fmt(-net)
-    return "%s\n💸 Mise : %s   🏆 Reçu : %s\n💰 Solde : <b>%s IC</b>" % (
+        head = "❌ <b>Perdu -%s AC</b>" % fmt(-net)
+    return "%s\n💸 Mise : %s   🏆 Reçu : %s\n💰 Solde : <b>%s AC</b>" % (
         head, fmt(bet), fmt(payout), fmt(balance))
 
 
@@ -717,15 +791,15 @@ def bonus_lines(res):
     out = []
     for kind, a, amt in res["bonuses"]:
         if kind == "level":
-            out.append("⭐ <b>Niveau %s atteint !</b> Bonus +%s IC" % (a, fmt(amt)))
+            out.append("⭐ <b>Niveau %s atteint !</b> Bonus +%s AC" % (a, fmt(amt)))
         elif kind == "streak":
-            out.append("🔥 <b>Série de %s victoires !</b> Bonus +%s IC" % (a + 1, fmt(amt)))
+            out.append("🔥 <b>Série de %s victoires !</b> Bonus +%s AC" % (a + 1, fmt(amt)))
     return ("\n" + "\n".join(out)) if out else ""
 
 
 def bigwin_text(u, game_label, net, mult):
     return (
-        "🚨🚨 <b>BIG WIN</b> 🚨🚨\n%s\n%s vient de remporter <b>+%s IC</b> au %s (×%s) !\n"
+        "🚨🚨 <b>BIG WIN</b> 🚨🚨\n%s\n%s vient de remporter <b>+%s AC</b> au %s (×%s) !\n"
         "🥂 Bravo, la salle applaudit !" % (LINE, mention(u), fmt(net), game_label, mult)
     )
 
@@ -738,15 +812,15 @@ def profile_text(u, rank):
     _i, vname, vemoji, vmult, vnext = vip_tier(u["total_wagered"])
     vip_line = "%s <b>%s</b>" % (vemoji, vname)
     if vnext:
-        vip_line += "  (prochain palier : %s IC misés)" % fmt(vnext)
+        vip_line += "  (prochain palier : %s AC misés)" % fmt(vnext)
     return (
         "%s\n%s\n👤 %s  ·  %s\n%s\n"
-        "💰 Solde : <b>%s IC</b>\n"
+        "💰 Solde : <b>%s AC</b>\n"
         "⭐ Niveau <b>%s</b>  %s  %s/%s XP\n"
         "🏅 Classement : <b>#%s</b>\n%s\n"
         "🎮 Parties : %s   🔥 Série : %s (record %s)\n"
         "💸 Misé : %s   🏆 Gagné : %s\n"
-        "🚀 Plus gros gain : %s IC"
+        "🚀 Plus gros gain : %s AC"
     ) % (BRAND, LINE, mention(u), vip_line, LINE, fmt(u["balance"]), lvl,
          level_bar(u["xp"] - lo, hi - lo), fmt(u["xp"] - lo), fmt(hi - lo), rank, LINE,
          fmt(u["games_played"]), u["win_streak"], u["best_streak"], fmt(u["total_wagered"]),
@@ -799,7 +873,7 @@ def rules_kb():
 
 
 TUTO = [
-    ("🎓 <b>TUTORIEL 1/3 — Tes pièces</b>\n\nTu as reçu un capital de départ en Infinity Coins (IC).\n"
+    ("🎓 <b>TUTORIEL 1/3 — Tes pièces</b>\n\nTu as reçu un capital de départ en Aurum Coins (AC).\n"
      "Ces pièces sont <b>virtuelles</b> : elles ne valent rien en vrai et ne servent qu'à jouer.\n\n"
      "👉 Tape <code>/solde</code> pour voir ton profil."),
     ("🎓 <b>TUTORIEL 2/3 — Gagner des pièces</b>\n\n"
@@ -838,7 +912,7 @@ def top_text(rows, tab):
     for i, r in enumerate(rows):
         medal = MEDALS[i] if i < 3 else "%d." % (i + 1)
         sign = "+" if tab == "week" and r["score"] > 0 else ""
-        lines.append("%s %s — <b>%s%s IC</b>" % (medal, escape(r["first_name"]), sign, fmt(r["score"])))
+        lines.append("%s %s — <b>%s%s AC</b>" % (medal, escape(r["first_name"]), sign, fmt(r["score"])))
     return "\n".join(lines)
 
 
@@ -851,7 +925,429 @@ def top_kb(tab):
 
 
 # ======================================================================
-# 8. PARTIES : slots, pile ou face, dés, roulette, blackjack
+# 8. GRAPHISMES : images et animations (bannière, table, roulette, pièce)
+# ======================================================================
+
+def gfx_fmt(n):
+    return "{:,}".format(int(n)).replace(",", " ")
+
+
+gfx_GOLD = (212, 175, 55)
+gfx_GOLD_L = (246, 220, 130)
+gfx_GOLD_D = (140, 105, 22)
+gfx_BLACK = (10, 10, 14)
+gfx_INK = (24, 24, 30)
+gfx_FELT = (16, 104, 66)
+gfx_FELT_D = (6, 46, 30)
+gfx_CRIMSON = (176, 20, 44)
+gfx_IVORY = (250, 247, 238)
+gfx_LANCZOS = Image.LANCZOS
+
+gfx_FONTS = {}
+
+
+def gfx_font(size):
+    size = int(size)
+    if size not in gfx_FONTS:
+        try:
+            gfx_FONTS[size] = ImageFont.load_default(size=size)
+        except TypeError:
+            gfx_FONTS[size] = ImageFont.load_default()
+    return gfx_FONTS[size]
+
+
+def gfx_text(d, xy, s, size, fill, anchor="mm", bold=0, spacing=0, shadow=False):
+    f = gfx_font(size)
+    if shadow:
+        gfx_text(d, (xy[0] + 2, xy[1] + 3), s, size, (0, 0, 0), anchor, bold, spacing)
+    if not spacing:
+        d.text(xy, s, font=f, fill=fill, anchor=anchor, stroke_width=bold, stroke_fill=fill)
+        return
+    total = sum(d.textlength(ch, font=f) for ch in s) + spacing * (len(s) - 1)
+    x = xy[0] - total / 2 if anchor[0] == "m" else xy[0]
+    for ch in s:
+        d.text((x, xy[1]), ch, font=f, fill=fill, anchor="l" + anchor[1], stroke_width=bold, stroke_fill=fill)
+        x += d.textlength(ch, font=f) + spacing
+
+
+def gfx_to_png(im):
+    buf = io.BytesIO()
+    im.convert("RGB").save(buf, "PNG", optimize=True)
+    return buf.getvalue()
+
+
+def gfx_radial(w, h, inner, outer):
+    g = Image.radial_gradient("L").resize((w, h), gfx_LANCZOS)
+    return Image.composite(Image.new("RGB", (w, h), outer), Image.new("RGB", (w, h), inner), g)
+
+
+def gfx_gold_frame(d, w, h, pad=16, r=26):
+    d.rounded_rectangle((pad, pad, w - pad, h - pad), r, outline=gfx_GOLD, width=4)
+    d.rounded_rectangle((pad + 10, pad + 10, w - pad - 10, h - pad - 10), r - 6, outline=gfx_GOLD_D, width=2)
+
+
+# ---------- symboles de cartes ----------
+
+def gfx_suit(d, cx, cy, s, kind, color):
+    """Dessine ♠ ♥ ♦ ♣ avec des formes (pas de police spéciale nécessaire)."""
+    if kind == "♥" or kind == "♠":
+        sign = 1 if kind == "♥" else -1
+        for dx in (-0.27, 0.27):
+            x, y, r = cx + dx * s, cy - sign * 0.14 * s, 0.30 * s
+            d.ellipse((x - r, y - r, x + r, y + r), fill=color)
+        d.polygon([(cx - 0.55 * s, cy - sign * 0.05 * s), (cx + 0.55 * s, cy - sign * 0.05 * s),
+                   (cx, cy + sign * 0.62 * s)], fill=color)
+        if kind == "♠":
+            d.polygon([(cx, cy + 0.05 * s), (cx - 0.22 * s, cy + 0.66 * s), (cx + 0.22 * s, cy + 0.66 * s)], fill=color)
+    elif kind == "♦":
+        d.polygon([(cx, cy - 0.68 * s), (cx + 0.46 * s, cy), (cx, cy + 0.68 * s), (cx - 0.46 * s, cy)], fill=color)
+    else:
+        for dx, dy in ((0, -0.30), (-0.30, 0.06), (0.30, 0.06)):
+            x, y, r = cx + dx * s, cy + dy * s, 0.29 * s
+            d.ellipse((x - r, y - r, x + r, y + r), fill=color)
+        d.polygon([(cx, cy - 0.05 * s), (cx - 0.22 * s, cy + 0.68 * s), (cx + 0.22 * s, cy + 0.68 * s)], fill=color)
+
+
+gfx_SUITS = "♠♥♦♣"
+gfx_RANKS = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"]
+
+
+def gfx_card(c, w=150, h=212):
+    """Une carte (entier 0-51) sous forme d'image RGBA."""
+    S = 3
+    W, H = w * S, h * S
+    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((0, 0, W - 1, H - 1), 16 * S, fill=gfx_IVORY, outline=(176, 168, 150), width=2 * S)
+    rank, kind = gfx_RANKS[c % 13], gfx_SUITS[c // 13]
+    color = gfx_CRIMSON if kind in "♥♦" else gfx_INK
+    corner = Image.new("RGBA", (50 * S, 76 * S), (0, 0, 0, 0))
+    cd = ImageDraw.Draw(corner)
+    gfx_text(cd, (25 * S, 20 * S), rank, 32 * S if len(rank) == 1 else 27 * S, color, bold=S // 2)
+    gfx_suit(cd, 25 * S, 52 * S, 15 * S, kind, color)
+    im.alpha_composite(corner, (7 * S, 5 * S))
+    im.alpha_composite(corner.rotate(180), (W - 57 * S, H - 81 * S))
+    if gfx_RANKS.index(rank) >= 10:
+        d.rounded_rectangle((38 * S, 52 * S, W - 38 * S, H - 52 * S), 10 * S, outline=color, width=2 * S)
+        gfx_text(d, (W / 2, H / 2 - 8 * S), rank, 70 * S, color, bold=S)
+        gfx_suit(d, W / 2, H / 2 + 42 * S, 24 * S, kind, color)
+    else:
+        gfx_suit(d, W / 2, H / 2, 44 * S, kind, color)
+    return im.resize((w, h), gfx_LANCZOS)
+
+
+def gfx_card_back(w=150, h=212):
+    S = 3
+    W, H = w * S, h * S
+    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((0, 0, W - 1, H - 1), 16 * S, fill=gfx_IVORY)
+    d.rounded_rectangle((8 * S, 8 * S, W - 8 * S, H - 8 * S), 11 * S, fill=(120, 14, 34))
+    d.rounded_rectangle((15 * S, 15 * S, W - 15 * S, H - 15 * S), 8 * S, outline=gfx_GOLD, width=2 * S)
+    pat = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    pd = ImageDraw.Draw(pat)
+    for k in range(-8, 9):
+        pd.line((0, H / 2 + k * 26 * S - W / 2, W, H / 2 + k * 26 * S + W / 2), fill=(150, 24, 48), width=2 * S)
+        pd.line((0, H / 2 + k * 26 * S + W / 2, W, H / 2 + k * 26 * S - W / 2), fill=(150, 24, 48), width=2 * S)
+    mask = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((16 * S, 16 * S, W - 16 * S, H - 16 * S), 7 * S, fill=255)
+    im.paste(pat, (0, 0), Image.composite(pat.split()[3], Image.new("L", (W, H), 0), mask))
+    d.rounded_rectangle((15 * S, 15 * S, W - 15 * S, H - 15 * S), 8 * S, outline=gfx_GOLD, width=2 * S)
+    d.ellipse((W / 2 - 34 * S, H / 2 - 34 * S, W / 2 + 34 * S, H / 2 + 34 * S), fill=(90, 8, 26), outline=gfx_GOLD, width=3 * S)
+    gfx_text(d, (W / 2, H / 2), "A", 44 * S, gfx_GOLD_L, bold=S)
+    return im.resize((w, h), gfx_LANCZOS)
+
+
+def gfx_chip(d, cx, cy, r, color):
+    d.ellipse((cx - r, cy - r + 4, cx + r, cy + r + 4), fill=(0, 0, 0))
+    d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=color)
+    for i in range(8):
+        d.pieslice((cx - r, cy - r, cx + r, cy + r), i * 45 - 8, i * 45 + 8, fill=gfx_IVORY)
+    ri = r * 0.74
+    d.ellipse((cx - ri, cy - ri, cx + ri, cy + ri), fill=color, outline=gfx_IVORY, width=2)
+    ri = r * 0.5
+    d.ellipse((cx - ri, cy - ri, cx + ri, cy + ri), outline=gfx_GOLD_L, width=2)
+
+
+# ---------- Bannière d'accueil ----------
+
+def gfx_banner():
+    W, H = 1000, 460
+    im = gfx_radial(W, H, (38, 30, 12), gfx_BLACK)
+    d = ImageDraw.Draw(im)
+    gfx_gold_frame(d, W, H)
+    for kind, x, y in (("♠", 90, 110), ("♥", 910, 110), ("♦", 90, 350), ("♣", 910, 350)):
+        gfx_suit(d, x, y, 34, kind, gfx_CRIMSON if kind in "♥♦" else gfx_GOLD)
+    d.line((250, 215, 750, 215), fill=gfx_GOLD_D, width=2)
+    d.line((250, 245, 750, 245), fill=gfx_GOLD_D, width=2)
+    for kind, x in zip(gfx_SUITS, (410, 470, 530, 590)):
+        gfx_suit(d, x, 230, 11, kind, gfx_CRIMSON if kind in "♥♦" else gfx_GOLD)
+    gfx_text(d, (W / 2, 150), "A U R U M", 120, gfx_GOLD_L, bold=2, spacing=14, shadow=True)
+    gfx_text(d, (W / 2, 330), "C A S I N O", 82, gfx_GOLD, bold=1, spacing=18, shadow=True)
+    return gfx_to_png(im)
+
+
+# ---------- Table de blackjack ----------
+
+def gfx_blackjack_table(player, dealer, hide_dealer, bet, result=None, pv=None, dv=None):
+    W, H = 1000, 640
+    im = gfx_radial(W, H, gfx_FELT, gfx_FELT_D).convert("RGBA")
+    d = ImageDraw.Draw(im)
+    gfx_gold_frame(d, W, H, 14, 30)
+    gfx_text(d, (W / 2, 62), "A U R U M   C A S I N O", 28, gfx_GOLD, spacing=8)
+    if not result:
+        gfx_text(d, (W / 2, 334), "BLACKJACK PAIE 3 POUR 2", 26, (214, 190, 110), spacing=5)
+        d.line((120, 334, 270, 334), fill=gfx_GOLD_D, width=2)
+        d.line((730, 334, 880, 334), fill=gfx_GOLD_D, width=2)
+
+    def hand(cards, y, hide=False):
+        n = len(cards)
+        step = 82 if n > 4 else 96
+        total_w = 150 + step * (n - 1)
+        x0 = (W - total_w) // 2
+        for i, c in enumerate(cards):
+            img = gfx_card_back() if (hide and i == 1) else gfx_card(c)
+            sh = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            ImageDraw.Draw(sh).rounded_rectangle((x0 + i * step + 6, y + 8, x0 + i * step + 156, y + 222), 16, fill=(0, 0, 0, 110))
+            im.alpha_composite(sh.filter(ImageFilter.GaussianBlur(7)))
+            im.alpha_composite(img, (x0 + i * step, y))
+
+    hand(dealer, 84, hide_dealer)
+    hand(player, 372)
+    dd = ImageDraw.Draw(im)
+
+    def badge(x, y, label, val):
+        dd.rounded_rectangle((x - 118, y - 26, x + 118, y + 26), 26, fill=(0, 0, 0, 170), outline=gfx_GOLD, width=2)
+        gfx_text(dd, (x - 38, y), label, 22, gfx_GOLD_L, spacing=3)
+        gfx_text(dd, (x + 78, y), str(val), 30, gfx_IVORY, bold=1)
+
+    badge(150, 192, "CROUPIER", dv if dv is not None else "?")
+    badge(150, 480, "JOUEUR", pv if pv is not None else "?")
+    # mise (pile de jetons)
+    cx, cy = 880, 500
+    for k, col in enumerate(((176, 20, 44), (30, 90, 160), (176, 20, 44))):
+        gfx_chip(dd, cx, cy - k * 14, 46, col)
+    dd.rounded_rectangle((cx - 78, cy + 52, cx + 78, cy + 90), 18, fill=(0, 0, 0, 190), outline=gfx_GOLD, width=2)
+    gfx_text(dd, (cx, cy + 71), gfx_fmt(bet) + " AC", 24, gfx_GOLD_L, bold=1)
+
+    if result:
+        label, col = result
+        band = Image.new("RGBA", (W, 76), (0, 0, 0, 0))
+        bd = ImageDraw.Draw(band)
+        bd.rounded_rectangle((120, 2, W - 120, 74), 36, fill=(0, 0, 0, 225), outline=col, width=4)
+        gfx_text(bd, (W / 2, 38), label, 46, col, bold=1, spacing=10)
+        im.alpha_composite(band, (0, 297))
+    return gfx_to_png(im)
+
+
+# ---------- Roulette animée ----------
+
+gfx_ORDER = [0, 32, 15, 19, 4, 21, 2, 25, 17, 34, 6, 27, 13, 36, 11, 30, 8, 23, 10, 5, 24, 16, 33, 1, 20, 14, 31, 9, 22, 18, 29, 7, 28, 12, 35, 3, 26]
+gfx_REDS = {1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36}
+
+
+def gfx_num_color(n):
+    return (24, 120, 60) if n == 0 else (gfx_CRIMSON if n in gfx_REDS else (20, 20, 24))
+
+
+def gfx_wheel(size):
+    S = 2
+    W = size * S
+    R = W / 2
+    im = Image.new("RGBA", (W, W), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+
+    def circ(r, **kw):
+        d.ellipse((R - r, R - r, R + r, R + r), **kw)
+
+    circ(R - 2, fill=(70, 40, 20))
+    circ(R * 0.965, fill=(104, 62, 30))
+    circ(R * 0.93, fill=gfx_GOLD_D)
+    circ(R * 0.915, fill=gfx_GOLD)
+    circ(R * 0.90, fill=(26, 26, 32))
+    circ(R * 0.80, fill=(36, 36, 44))
+    n = len(gfx_ORDER)
+    w = 360 / n
+    r_out, r_in = R * 0.76, R * 0.50
+    for i, num in enumerate(gfx_ORDER):
+        b = i * w - 90
+        d.pieslice((R - r_out, R - r_out, R + r_out, R + r_out), b - w / 2, b + w / 2, fill=gfx_num_color(num), outline=gfx_GOLD, width=2)
+    circ(r_in, fill=(30, 26, 34))
+    for i, num in enumerate(gfx_ORDER):
+        a = math.radians(i * w)
+        t = Image.new("RGBA", (70 * S // 2, 40 * S // 2), (0, 0, 0, 0))
+        gfx_text(ImageDraw.Draw(t), (t.width / 2, t.height / 2), str(num), 17 * S, gfx_IVORY, bold=0)
+        t = t.rotate(-i * w, expand=True, resample=Image.BICUBIC)
+        rr = R * 0.66
+        im.alpha_composite(t, (int(R + rr * math.sin(a) - t.width / 2), int(R - rr * math.cos(a) - t.height / 2)))
+    circ(r_in, outline=gfx_GOLD, width=3)
+    circ(R * 0.46, fill=(54, 34, 20))
+    circ(R * 0.40, fill=gfx_GOLD_D)
+    for k in range(4):
+        a = math.radians(k * 90 + 45)
+        d.line((R, R, R + R * 0.40 * math.sin(a), R - R * 0.40 * math.cos(a)), fill=gfx_GOLD_L, width=5)
+    circ(R * 0.17, fill=gfx_GOLD)
+    circ(R * 0.10, fill=gfx_GOLD_L)
+    return im.resize((size, size), gfx_LANCZOS)
+
+
+def gfx_roulette_gif(number, size=360):
+    wheel = gfx_wheel(size)
+    bg = gfx_radial(size, size, (46, 36, 14), gfx_BLACK).convert("RGBA")
+    bd = ImageDraw.Draw(bg)
+    bd.rounded_rectangle((6, 6, size - 7, size - 7), 22, outline=gfx_GOLD_D, width=3)
+    idx = gfx_ORDER.index(number)
+    phi_f = (-idx * 360 / len(gfx_ORDER)) % 360 + 360 * 2
+    n_frames = 38
+    c = size / 2
+    frames, durations = [], []
+    for k in range(n_frames):
+        p = k / (n_frames - 1)
+        e_w = 1 - (1 - p) ** 2.4
+        e_b = 1 - (1 - p) ** 1.9
+        phi = phi_f - 360 * 2.2 * (1 - e_w)
+        theta = 360 * 4.0 * (1 - e_b)
+        drop = min(1.0, max(0.0, (p - 0.50) / 0.30))
+        drop = drop * drop * (3 - 2 * drop)
+        wob = math.sin(p * 40) * 0.025 * (1 - p) ** 1.5 * size
+        r = (0.80 - 0.15 * drop) * c * 0.98 + wob
+        fr = bg.copy()
+        w2 = wheel.rotate(-phi, resample=Image.BICUBIC)
+        fr.alpha_composite(w2, (0, 0))
+        fd = ImageDraw.Draw(fr)
+        bx, by = c + r * math.sin(math.radians(theta)), c - r * math.cos(math.radians(theta))
+        br = size * 0.022
+        fd.ellipse((bx - br + 2, by - br + 3, bx + br + 2, by + br + 3), fill=(0, 0, 0, 120))
+        fd.ellipse((bx - br, by - br, bx + br, by + br), fill=(250, 250, 250))
+        fd.ellipse((bx - br * 0.5, by - br * 0.6, bx, by - br * 0.1), fill=(255, 255, 255))
+        gfx_text(fd, (c, size - 22), "LES JEUX SONT FAITS", 15, gfx_GOLD_L, spacing=3)
+        frames.append(fr)
+        durations.append(int(55 + 110 * p * p))
+    final = frames[-1].copy()
+    fd = ImageDraw.Draw(final)
+    col = gfx_num_color(number)
+    fd.ellipse((c - 44, c - 44, c + 44, c + 44), fill=col, outline=gfx_GOLD, width=4)
+    gfx_text(fd, (c, c), str(number), 46, gfx_IVORY, bold=1)
+    frames += [final, final]
+    durations += [600, 7000]
+    pal = [f.convert("RGB").quantize(colors=64, method=Image.MEDIANCUT, dither=Image.NONE) for f in frames]
+    buf = io.BytesIO()
+    pal[0].save(buf, "GIF", save_all=True, append_images=pal[1:], duration=durations, loop=0, optimize=False, disposal=1)
+    return buf.getvalue()
+
+
+# ---------- Pièce ----------
+
+def gfx_coin_face(kind, R):
+    S = 2
+    W = R * 2 * S
+    im = Image.new("RGBA", (W, W), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    c = W / 2
+    for i in range(R * S, 0, -2):
+        t = 1 - i / (R * S)
+        col = (int(gfx_GOLD_D[0] + (gfx_GOLD_L[0] - gfx_GOLD_D[0]) * t * 1.0), int(gfx_GOLD_D[1] + (gfx_GOLD_L[1] - gfx_GOLD_D[1]) * t * 1.0), int(gfx_GOLD_D[2] + (gfx_GOLD_L[2] - gfx_GOLD_D[2]) * t * 1.0))
+        d.ellipse((c - i, c - i, c + i, c + i), fill=col)
+    d.ellipse((c - R * S + 2, c - R * S + 2, c + R * S - 2, c + R * S - 2), outline=(110, 80, 14), width=6)
+    ri = R * S * 0.82
+    d.ellipse((c - ri, c - ri, c + ri, c + ri), outline=(110, 80, 14), width=5)
+    for k in range(48):
+        a = math.radians(k * 7.5)
+        d.line((c + R * S * 0.86 * math.sin(a), c - R * S * 0.86 * math.cos(a), c + R * S * 0.95 * math.sin(a), c - R * S * 0.95 * math.cos(a)), fill=(110, 80, 14), width=4)
+    dark = (96, 68, 10)
+    if kind == "F":
+        s = R * S
+        d.polygon([(c - 0.52 * s, c + 0.28 * s), (c - 0.60 * s, c - 0.30 * s), (c - 0.28 * s, c - 0.02 * s), (c, c - 0.46 * s),
+                   (c + 0.28 * s, c - 0.02 * s), (c + 0.60 * s, c - 0.30 * s), (c + 0.52 * s, c + 0.28 * s)], fill=dark)
+        d.rectangle((c - 0.52 * s, c + 0.30 * s, c + 0.52 * s, c + 0.42 * s), fill=dark)
+        for x, y in ((-0.60, -0.34), (0, -0.50), (0.60, -0.34)):
+            d.ellipse((c + x * s - 0.07 * s, c + y * s - 0.07 * s, c + x * s + 0.07 * s, c + y * s + 0.07 * s), fill=dark)
+        gfx_text(d, (c, c + 0.66 * s), "FACE", int(0.2 * s), dark, bold=1, spacing=10)
+    else:
+        s = R * S
+        gfx_text(d, (c, c - 0.02 * s), "AC", int(0.78 * s), dark, bold=3)
+        gfx_text(d, (c, c - 0.58 * s), "AURUM", int(0.17 * s), dark, bold=1, spacing=8)
+        gfx_text(d, (c, c + 0.58 * s), "PILE", int(0.2 * s), dark, bold=1, spacing=10)
+    return im.resize((R * 2, R * 2), gfx_LANCZOS)
+
+
+def gfx_coin_gif(side, size=340):
+    R = int(size * 0.28)
+    front, back = gfx_coin_face("P", R), gfx_coin_face("F", R)
+    bg = gfx_radial(size, size, (52, 40, 14), gfx_BLACK).convert("RGBA")
+    ImageDraw.Draw(bg).rounded_rectangle((6, 6, size - 7, size - 7), 22, outline=gfx_GOLD_D, width=3)
+    n_frames = 32
+    total = 2 * math.pi * 4 + (0 if side == "P" else math.pi)
+    ground = size * 0.78
+    frames, durations = [], []
+    for k in range(n_frames):
+        p = k / (n_frames - 1)
+        e = 1 - (1 - p) ** 2.2
+        th = total * e
+        height = 4 * p * (1 - p) * size * 0.34
+        cy = ground - R - height
+        sy = abs(math.cos(th))
+        face = front if math.cos(th) >= 0 else back
+        h = max(3, int(2 * R * sy))
+        fr = bg.copy()
+        sh = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        sw = int(R * (1.0 - 0.45 * (height / (size * 0.34 + 1))))
+        ImageDraw.Draw(sh).ellipse((size / 2 - sw, ground - 8, size / 2 + sw, ground + 14), fill=(0, 0, 0, 150))
+        fr.alpha_composite(sh.filter(ImageFilter.GaussianBlur(5)))
+        img = face.resize((2 * R, h), gfx_LANCZOS)
+        if sy < 0.12:
+            rim = Image.new("RGBA", (2 * R, h), gfx_GOLD_D)
+            m = Image.new("L", (2 * R, h), 0)
+            ImageDraw.Draw(m).ellipse((0, 0, 2 * R - 1, h - 1), fill=255)
+            img = Image.composite(rim, Image.new("RGBA", (2 * R, h), (0, 0, 0, 0)), m)
+        fr.alpha_composite(img, (int(size / 2 - R), int(cy - h / 2)))
+        frames.append(fr)
+        durations.append(int(50 + 90 * p * p))
+    final = frames[-1].copy()
+    gfx_text(ImageDraw.Draw(final), (size / 2, size - 28), "PILE" if side == "P" else "FACE", 26, gfx_GOLD_L, bold=1, spacing=10)
+    frames += [final, final]
+    durations += [500, 7000]
+    pal = [f.convert("RGB").quantize(colors=64, method=Image.MEDIANCUT, dither=Image.NONE) for f in frames]
+    buf = io.BytesIO()
+    pal[0].save(buf, "GIF", save_all=True, append_images=pal[1:], duration=durations, loop=0, optimize=False, disposal=1)
+    return buf.getvalue()
+
+
+# ---------- Bannières de gros gains ----------
+
+def gfx_win_banner(amount, jackpot=False):
+    W, H = 1000, 520
+    im = gfx_radial(W, H, (70, 50, 10) if not jackpot else (90, 12, 30), gfx_BLACK).convert("RGBA")
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+    cx, cy = W / 2, H / 2
+    for i in range(24):
+        a0 = math.radians(i * 15)
+        a1 = math.radians(i * 15 + 7)
+        L = 900
+        od.polygon([(cx, cy), (cx + L * math.sin(a0), cy - L * math.cos(a0)), (cx + L * math.sin(a1), cy - L * math.cos(a1))], fill=(246, 220, 130, 26))
+    im.alpha_composite(ov)
+    d = ImageDraw.Draw(im)
+    gfx_gold_frame(d, W, H, 14, 30)
+    rnd = random.Random(7)
+    for _ in range(34):
+        x, y, r = rnd.randint(50, W - 50), rnd.randint(40, H - 40), rnd.randint(8, 20)
+        if abs(x - cx) < 330 and abs(y - cy) < 120:
+            continue
+        d.ellipse((x - r, y - r, x + r, y + r), fill=gfx_GOLD, outline=gfx_GOLD_D, width=3)
+        d.ellipse((x - r * 0.55, y - r * 0.55, x + r * 0.55, y + r * 0.55), outline=gfx_GOLD_L, width=2)
+    if jackpot:
+        gfx_text(d, (cx, 120), "J A C K P O T", 112, gfx_GOLD_L, bold=3, spacing=8, shadow=True)
+        gfx_text(d, (cx, 245), "7  7  7", 120, gfx_CRIMSON, bold=4, spacing=30, shadow=True)
+    else:
+        gfx_text(d, (cx, 145), "B I G   W I N", 120, gfx_GOLD_L, bold=3, spacing=10, shadow=True)
+    gfx_text(d, (cx, 380), "+" + gfx_fmt(amount) + " AC", 104, gfx_IVORY, bold=2, shadow=True)
+    gfx_text(d, (cx, 470), "A U R U M   C A S I N O", 24, gfx_GOLD, spacing=8)
+    return gfx_to_png(im)
+
+
+# ======================================================================
+# 9. PARTIES : slots, pile ou face, dés, roulette, blackjack
 # ======================================================================
 
 
@@ -903,7 +1399,20 @@ def _guard(ctx, rid):
 def _maybe_bigwin(ctx, game, net, bet, mult):
     if net >= 5000 and net >= 10 * bet:
         label = GAMES[game]["label"]
-        tg_send(ctx["chat_id"], bigwin_text(ctx["user"], label, net, mult))
+        text = bigwin_text(ctx["user"], label, net, mult)
+        try:
+            tg_send_photo(ctx["chat_id"], gfx_win_banner(net), text)
+        except Exception:
+            tg_send(ctx["chat_id"], text)
+
+
+def _jackpot_announce(ctx, pool):
+    u = ctx["user"]
+    text = "💎🚨 <b>JACKPOT !</b> 🚨💎\n%s\n%s remporte la cagnotte : <b>+%s AC</b> !" % (LINE, mention(u), fmt(pool))
+    try:
+        tg_send_photo(ctx["chat_id"], gfx_win_banner(pool, True), text)
+    except Exception:
+        tg_send(ctx["chat_id"], text)
 
 
 # ---------- point d'entrée ----------
@@ -938,12 +1447,12 @@ def play_start(ctx, game, bet_arg):
     if game == "blackjack":
         return bj_start(ctx, bet)
     if game == "coinflip":
-        return show(ctx, "🪙 <b>PILE OU FACE</b>\n%s\nMise : <b>%s IC</b>\nChoisis ton côté :" % (LINE, fmt(bet)),
+        return show(ctx, "🪙 <b>PILE OU FACE</b>\n%s\nMise : <b>%s AC</b>\nChoisis ton côté :" % (LINE, fmt(bet)),
                     kb([btn("🪙 Pile", "cf:%s:%s:P" % (u["id"], bet)), btn("👑 Face", "cf:%s:%s:F" % (u["id"], bet))],
                        [btn("⬅️ Changer la mise", "p:coinflip:%s" % u["id"])]))
     if game == "dice":
         uid = u["id"]
-        return show(ctx, "🎲 <b>DÉS</b>\n%s\nMise : <b>%s IC</b>\nPrédis le résultat :" % (LINE, fmt(bet)),
+        return show(ctx, "🎲 <b>DÉS</b>\n%s\nMise : <b>%s AC</b>\nPrédis le résultat :" % (LINE, fmt(bet)),
                     kb([btn("⬇️ Bas 1-3 (×1,94)", "dc:%s:%s:L" % (uid, bet)),
                         btn("⬆️ Haut 4-6 (×1,94)", "dc:%s:%s:H" % (uid, bet))],
                        [btn(str(i), "dc:%s:%s:%s" % (uid, bet, i)) for i in range(1, 7)],
@@ -962,7 +1471,7 @@ def play_slots(ctx, bet):
         return deny(ctx, bal)
     try:
         if ctx.get("edit_msg"):
-            tg_edit(chat, ctx["edit_msg"], "🎰 <b>SLOTS</b> · mise <b>%s IC</b>" % fmt(bet))
+            tg_edit(chat, ctx["edit_msg"], "🎰 <b>SLOTS</b> · mise <b>%s AC</b>" % fmt(bet))
         dm = tg_send_dice(chat, "🎰", ctx.get("reply_to"))
         value = dm["dice"]["value"]
         mult, title, syms, jack = slots_evaluate(value)
@@ -978,12 +1487,12 @@ def play_slots(ctx, bet):
         _guard(ctx, rid)
         raise
     text = (
-        "🎰 <b>INFINITY SLOTS</b>\n%s\n👤 %s\n┃ %s ┃ %s ┃ %s ┃\n<b>%s</b>\n%s\n%s\n💎 Jackpot : %s IC%s"
+        "🎰 <b>AURUM SLOTS</b>\n%s\n👤 %s\n┃ %s ┃ %s ┃ %s ┃\n<b>%s</b>\n%s\n%s\n💎 Jackpot : %s AC%s"
     ) % (LINE, mention(u), syms[0], syms[1], syms[2], title, LINE,
          result_lines(bet, payout, res["balance"]), fmt(jp), bonus_lines(res))
     tg_send(chat, text, after_game_kb("slots", u["id"], bet, res["balance"]), dm["message_id"])
     if jack:
-        tg_send(chat, "💎🚨 <b>JACKPOT !</b> 🚨💎\n%s\n%s remporte la cagnotte : <b>+%s IC</b> !" % (LINE, mention(u), fmt(pool)))
+        _jackpot_announce(ctx, pool)
     else:
         _maybe_bigwin(ctx, "slots", res["net"], bet, mult)
 
@@ -1000,20 +1509,32 @@ def play_coinflip(ctx, bet, side):
         ctx["ack"]()
     chosen = "Pile" if side == "P" else "Face"
     try:
-        show(ctx, "🪙 <b>PILE OU FACE</b>\n%s\n👤 %s · tu choisis <b>%s</b>\n🌀 La pièce tourne…" % (LINE, mention(u), chosen))
-        time.sleep(1.6)
         outcome = _rng.choice(["P", "F"])
         win = outcome == side
         payout = int(bet * 1.96) if win else 0
+        head = "🪙 <b>PILE OU FACE</b>\n%s\n👤 %s · tu choisis <b>%s</b>\n" % (LINE, mention(u), chosen)
+        anim = None
+        try:
+            if ctx.get("edit_msg"):
+                tg_edit(ctx["chat_id"], ctx["edit_msg"], "🪙 <b>PILE OU FACE</b> · mise <b>%s AC</b> · <b>%s</b>" % (fmt(bet), chosen))
+            anim = tg_send_animation(ctx["chat_id"], gfx_coin_gif(outcome), head + "🌀 La pièce est lancée…", 340,
+                                     None, ctx.get("reply_to"))
+            time.sleep(3.2)
+        except Exception:
+            anim = None
         with db_tx() as conn:
             res = settle(conn, rid, payout, {"side": side, "outcome": outcome})
     except Exception:
         _guard(ctx, rid)
         raise
-    text = "🪙 <b>PILE OU FACE</b>\n%s\n👤 %s · tu avais choisi <b>%s</b>\nLa pièce tombe sur <b>%s</b> %s\n%s\n%s%s" % (
-        LINE, mention(u), chosen, "Pile" if outcome == "P" else "Face",
-        "🪙" if outcome == "P" else "👑", LINE, result_lines(bet, payout, res["balance"]), bonus_lines(res))
-    show(ctx, text, after_game_kb("coinflip", u["id"], bet, res["balance"]))
+    text = head + "La pièce tombe sur <b>%s</b> %s\n%s\n%s%s" % (
+        "Pile" if outcome == "P" else "Face", "🪙" if outcome == "P" else "👑", LINE,
+        result_lines(bet, payout, res["balance"]), bonus_lines(res))
+    kbd = after_game_kb("coinflip", u["id"], bet, res["balance"])
+    if anim:
+        tg_edit_caption(ctx["chat_id"], anim["message_id"], text, kbd)
+    else:
+        show(ctx, text, kbd)
     if win:
         _maybe_bigwin(ctx, "coinflip", res["net"], bet, 1.96)
 
@@ -1032,7 +1553,7 @@ def play_dice(ctx, bet, choice):
         ctx["ack"]()
     label = {"L": "Bas (1-3)", "H": "Haut (4-6)"}.get(choice, "le %s" % choice)
     try:
-        show(ctx, "🎲 <b>DÉS</b> · mise <b>%s IC</b> · ton pari : <b>%s</b>" % (fmt(bet), label))
+        show(ctx, "🎲 <b>DÉS</b> · mise <b>%s AC</b> · ton pari : <b>%s</b>" % (fmt(bet), label))
         dm = tg_send_dice(chat, "🎲", ctx.get("reply_to"))
         value = dm["dice"]["value"]
         time.sleep(3.0)
@@ -1064,7 +1585,7 @@ def roulette_menu(ctx, bet):
         return btn(txt, "rl:%s:%s:%s" % (uid, bet, t))
 
     return show(
-        ctx, "🎡 <b>ROULETTE</b>\n%s\nMise : <b>%s IC</b>\nSur quoi paries-tu ?" % (LINE, fmt(bet)),
+        ctx, "🎡 <b>ROULETTE</b>\n%s\nMise : <b>%s AC</b>\nSur quoi paries-tu ?" % (LINE, fmt(bet)),
         kb([b("🔴 Rouge ×2", "red"), b("⚫ Noir ×2", "black")],
            [b("Pair ×2", "even"), b("Impair ×2", "odd")],
            [b("1-18 ×2", "low"), b("19-36 ×2", "high")],
@@ -1081,7 +1602,7 @@ def roulette_numbers(ctx, bet):
         rows.append([btn("%s%d" % ("🔴" if n in ROULETTE_RED else "⚫", n), "rl:%s:%s:n%d" % (uid, bet, n))
                      for n in nums[i:i + 6]])
     rows.append([btn("⬅️ Retour", "g:roulette:%s:%s" % (uid, bet))])
-    return show(ctx, "🎯 <b>NUMÉRO PLEIN</b> · mise <b>%s IC</b> · gain ×36\nChoisis ton numéro :" % fmt(bet), kb(*rows))
+    return show(ctx, "🎯 <b>NUMÉRO PLEIN</b> · mise <b>%s AC</b> · gain ×36\nChoisis ton numéro :" % fmt(bet), kb(*rows))
 
 
 def play_roulette(ctx, bet, bet_type):
@@ -1095,15 +1616,20 @@ def play_roulette(ctx, bet, bet_type):
     if ctx.get("ack"):
         ctx["ack"]()
     label, mult = roulette_label(bet_type)
-    head = "🎡 <b>ROULETTE EUROPÉENNE</b>\n%s\n👤 %s\nPari : <b>%s</b> · mise %s IC\n" % (LINE, mention(u), label, fmt(bet))
+    head = "🎡 <b>ROULETTE EUROPÉENNE</b>\n%s\n👤 %s\nPari : <b>%s</b> · mise %s AC\n" % (LINE, mention(u), label, fmt(bet))
     try:
-        show(ctx, head + "🔔 Les jeux sont faits…")
-        time.sleep(1.2)
-        show(ctx, head + "⚪ La bille tourne… 🌀")
-        time.sleep(1.6)
         n = roulette_spin()
         win = roulette_wins(bet_type, n)
         payout = bet * mult if win else 0
+        anim = None
+        try:
+            if ctx.get("edit_msg"):
+                tg_edit(ctx["chat_id"], ctx["edit_msg"], "🎡 <b>ROULETTE</b> · mise <b>%s AC</b> · <b>%s</b>" % (fmt(bet), label))
+            anim = tg_send_animation(ctx["chat_id"], gfx_roulette_gif(n), head + "⚪ La bille tourne…", 360,
+                                     None, ctx.get("reply_to"))
+            time.sleep(4.0)
+        except Exception:
+            anim = None
         with db_tx() as conn:
             res = settle(conn, rid, payout, {"bet_type": bet_type, "number": n})
     except Exception:
@@ -1111,7 +1637,11 @@ def play_roulette(ctx, bet, bet_type):
         raise
     text = head + "La bille s'arrête sur\n%s <b>%d</b>\n%s\n%s%s" % (
         roulette_color(n), n, LINE, result_lines(bet, payout, res["balance"]), bonus_lines(res))
-    show(ctx, text, after_game_kb("roulette", u["id"], bet, res["balance"]))
+    kbd = after_game_kb("roulette", u["id"], bet, res["balance"])
+    if anim:
+        tg_edit_caption(ctx["chat_id"], anim["message_id"], text, kbd)
+    else:
+        show(ctx, text, kbd)
     if win:
         _maybe_bigwin(ctx, "roulette", res["net"], bet, mult)
 
@@ -1121,7 +1651,7 @@ def play_roulette(ctx, bet, bet_type):
 def _bj_text(u, g, finished=False, outcome=None, pay=0, res=None):
     player, dealer, bet = g["player"], g["dealer"], g["bet"]
     dv = bj_value(dealer) if finished else bj_value(dealer[:1])
-    head = "🃏 <b>BLACKJACK</b> · mise <b>%s IC</b>%s\n%s\n" % (fmt(bet), " (doublée)" if g["doubled"] else "", LINE)
+    head = "🃏 <b>BLACKJACK</b> · mise <b>%s AC</b>%s\n%s\n" % (fmt(bet), " (doublée)" if g["doubled"] else "", LINE)
     body = "🎩 Croupier (%s) : <code>%s</code>\n👤 %s (%s) : <code>%s</code>\n%s\n" % (
         dv, bj_hand_str(dealer, hide_second=not finished), uname(u), bj_value(player),
         bj_hand_str(player), LINE)
@@ -1130,6 +1660,34 @@ def _bj_text(u, g, finished=False, outcome=None, pay=0, res=None):
     titles = {"blackjack": "🎉 <b>BLACKJACK !</b> (paiement 3:2)", "win": "🏆 <b>Tu bats le croupier !</b>",
               "push": "🤝 <b>Égalité</b>", "bust": "💥 <b>Tu dépasses 21</b>", "lose": "😬 <b>Le croupier gagne</b>"}
     return head + body + titles[outcome] + "\n" + result_lines(g["bet"], pay, res["balance"]) + bonus_lines(res)
+
+
+BJ_RESULT = {"blackjack": ("BLACKJACK !", gfx_GOLD_L), "win": ("GAGNE !", (126, 231, 150)),
+             "push": ("EGALITE", (232, 232, 232)), "bust": ("BUST", (240, 96, 96)), "lose": ("PERDU", (240, 96, 96))}
+BJ_TITLES = {"blackjack": "🎉 <b>BLACKJACK !</b> (paiement 3:2)", "win": "🏆 <b>Tu bats le croupier !</b>",
+             "push": "🤝 <b>Égalité</b>", "bust": "💥 <b>Tu dépasses 21</b>", "lose": "😬 <b>Le croupier gagne</b>"}
+
+
+def _bj_caption(u, g, finished=False, outcome=None, pay=0, res=None):
+    head = "🃏 <b>BLACKJACK</b> · mise <b>%s AC</b>%s\n%s\n👤 %s\n" % (
+        fmt(g["bet"]), " (doublée)" if g["doubled"] else "", LINE, mention(u))
+    if not finished:
+        return head + "👇 À toi de jouer !"
+    return head + BJ_TITLES[outcome] + "\n" + result_lines(g["bet"], pay, res["balance"]) + bonus_lines(res)
+
+
+def _bj_image(g, finished=False, outcome=None):
+    p, dl = g["player"], g["dealer"]
+    return gfx_blackjack_table(p, dl, not finished, g["bet"], BJ_RESULT[outcome] if finished else None,
+                               bj_value(p), bj_value(dl) if finished else bj_value(dl[:1]))
+
+
+def _bj_update(chat, mid, u, g, kbd, finished=False, outcome=None, pay=0, res=None):
+    """Met à jour la table (image). Si l'image échoue, on retombe sur la version texte."""
+    try:
+        tg_edit_photo(chat, mid, _bj_image(g, finished, outcome), _bj_caption(u, g, finished, outcome, pay, res), kbd)
+    except Exception:
+        tg_edit(chat, mid, _bj_text(u, g, finished, outcome, pay, res), kbd)
 
 
 def _bj_kb(gid, n_cards, can_double):
@@ -1186,7 +1744,7 @@ def bj_start(ctx, bet):
                 return deny(ctx, "🃏 Tu as déjà une partie en cours : termine-la d'abord !")
             out = _bj_apply(conn, old, "s")          # partie abandonnée : on la clôt
             stale_msg = (old["chat_id"], old["message_id"],
-                         _bj_text(u, out["g"], True, out["outcome"], out["pay"], out["res"]))
+                         _bj_caption(u, out["g"], True, out["outcome"], out["pay"], out["res"]))
             conn.execute("UPDATE users SET last_play_at = NULL WHERE id=%s", (u["id"],))
         rid, bal = place_bet(conn, u["id"], "blackjack", bet)
         if rid is None:
@@ -1210,12 +1768,21 @@ def bj_start(ctx, bet):
         ctx["ack"]()
     try:
         if ctx.get("edit_msg"):
-            tg_edit(chat, ctx["edit_msg"], "🃏 <b>BLACKJACK</b> · mise <b>%s IC</b>" % fmt(bet))
+            tg_edit(chat, ctx["edit_msg"], "🃏 <b>BLACKJACK</b> · mise <b>%s AC</b>" % fmt(bet))
         if natural:
-            text = _bj_text(u, out["g"], True, out["outcome"], out["pay"], out["res"])
-            m = tg_send(chat, text, after_game_kb("blackjack", u["id"], bet, out["res"]["balance"]), ctx.get("reply_to"))
+            g2 = out["g"]
+            kbd = after_game_kb("blackjack", u["id"], bet, out["res"]["balance"])
+            try:
+                m = tg_send_photo(chat, _bj_image(g2, True, out["outcome"]),
+                                  _bj_caption(u, g2, True, out["outcome"], out["pay"], out["res"]), kbd, ctx.get("reply_to"))
+            except Exception:
+                m = tg_send(chat, _bj_text(u, g2, True, out["outcome"], out["pay"], out["res"]), kbd, ctx.get("reply_to"))
         else:
-            m = tg_send(chat, _bj_text(u, g), _bj_kb(gid, 2, bal >= bet), ctx.get("reply_to"))
+            kbd = _bj_kb(gid, 2, bal >= bet)
+            try:
+                m = tg_send_photo(chat, _bj_image(g), _bj_caption(u, g), kbd, ctx.get("reply_to"))
+            except Exception:
+                m = tg_send(chat, _bj_text(u, g), kbd, ctx.get("reply_to"))
             with db_tx() as conn:
                 conn.execute("UPDATE bj_games SET message_id=%s WHERE id=%s", (m["message_id"], gid))
     except Exception:
@@ -1243,16 +1810,16 @@ def bj_action(ctx, gid, action, n_cards):
     ctx["ack"]()
     g = out["g"]
     if out["finished"]:
-        tg_edit(chat, ctx["msg_id"], _bj_text(u, g, True, out["outcome"], out["pay"], out["res"]),
-                after_game_kb("blackjack", u["id"], g["bet"] if not g["doubled"] else g["bet"] // 2, out["res"]["balance"]))
-        net = out["res"]["net"]
-        _maybe_bigwin(ctx, "blackjack", net, g["bet"], 2)
+        _bj_update(chat, ctx["msg_id"], u, g,
+                   after_game_kb("blackjack", u["id"], g["bet"] if not g["doubled"] else g["bet"] // 2, out["res"]["balance"]),
+                   True, out["outcome"], out["pay"], out["res"])
+        _maybe_bigwin(ctx, "blackjack", out["res"]["net"], g["bet"], 2)
     else:
-        tg_edit(chat, ctx["msg_id"], _bj_text(u, g), _bj_kb(gid, len(g["player"]), False))
+        _bj_update(chat, ctx["msg_id"], u, g, _bj_kb(gid, len(g["player"]), False))
 
 
 # ======================================================================
-# 9. COMMANDES DU COMPTE
+# 10. COMMANDES DU COMPTE
 # ======================================================================
 
 GAME_ICON = {g: v["emoji"] for g, v in GAMES.items()}
@@ -1270,15 +1837,32 @@ def acc_reply(ctx, text, kbd=None):
     return tg_send(ctx["chat_id"], text, kbd, ctx.get("reply_to"))
 
 
+_BANNER = {}
+
+
+def lobby(ctx, text, kbd):
+    """Accueil avec la bannière dorée (nouveau message) ou mise à jour du menu (bouton)."""
+    if ctx.get("msg_id"):
+        return acc_reply(ctx, text, kbd)
+    if ctx.get("ack"):
+        ctx["ack"]()
+    try:
+        if "png" not in _BANNER:
+            _BANNER["png"] = gfx_banner()
+        return tg_send_photo(ctx["chat_id"], _BANNER["png"], text, kbd, ctx.get("reply_to"))
+    except Exception:
+        return tg_send(ctx["chat_id"], text, kbd, ctx.get("reply_to"))
+
+
 def acc_welcome(ctx):
     with db_tx() as conn:
         ensure_user(conn, ctx["user"])
         start = db_setting(conn, "start_balance")
-    acc_reply(ctx, welcome_text(ctx["user"], start), main_menu_kb())
+    lobby(ctx, welcome_text(ctx["user"], start), main_menu_kb())
 
 
 def acc_menu(ctx):
-    acc_reply(ctx, menu_text(), main_menu_kb())
+    lobby(ctx, menu_text(), main_menu_kb())
 
 
 def acc_games(ctx):
@@ -1320,8 +1904,8 @@ def acc_daily(ctx):
             return acc_reply(ctx, "⏳ Bonus déjà récupéré.")
         bal = credit(conn, u["id"], amount, "daily", streak)
     vip_txt = "  (%s %s ×%s)" % (vemoji, vname, vmult) if vmult > 1 else ""
-    acc_reply(ctx, "%s\n%s\n🎁 <b>BONUS QUOTIDIEN</b>\n+<b>%s IC</b>%s\n🔥 Série : <b>%s jour(s)</b>\n"
-               "💰 Solde : <b>%s IC</b>\n\n<i>Reviens demain, le bonus grandit chaque jour !</i>" % (
+    acc_reply(ctx, "%s\n%s\n🎁 <b>BONUS QUOTIDIEN</b>\n+<b>%s AC</b>%s\n🔥 Série : <b>%s jour(s)</b>\n"
+               "💰 Solde : <b>%s AC</b>\n\n<i>Reviens demain, le bonus grandit chaque jour !</i>" % (
         BRAND, LINE, fmt(amount), vip_txt, streak, fmt(bal)),
           kb([btn("🎮 Jouer", "m:games"), btn("🏠 Menu", "m:main")]))
 
@@ -1354,7 +1938,7 @@ def acc_history(ctx):
     for r in rows:
         net = r["payout"] - r["bet"]
         sign = "🟢 +" if net > 0 else ("⚪ " if net == 0 else "🔴 ")
-        lines.append("%s %s  %s%s IC  <i>%s</i>" % (
+        lines.append("%s %s  %s%s AC  <i>%s</i>" % (
             GAME_ICON.get(r["game"], "🎲"), GAMES.get(r["game"], {}).get("label", r["game"]),
             sign, fmt(net), r["created_at"].astimezone(tz).strftime("%d/%m %H:%M")))
     acc_reply(ctx, "\n".join(lines), kb([btn("👤 Profil", "m:profile"), btn("🏠 Menu", "m:main")]))
@@ -1364,7 +1948,7 @@ def acc_jackpot(ctx):
     with db_tx() as conn:
         ensure_user(conn, ctx["user"])
         amount = jackpot_amount(conn)
-    acc_reply(ctx, "%s\n%s\n💎 <b>JACKPOT</b>\nLa cagnotte grossit à chaque mise !\n\n💰 <b>%s IC</b>\n\n"
+    acc_reply(ctx, "%s\n%s\n💎 <b>JACKPOT</b>\nLa cagnotte grossit à chaque mise !\n\n💰 <b>%s AC</b>\n\n"
                "Pour la décrocher : 7️⃣7️⃣7️⃣ aux Slots." % (BRAND, LINE, fmt(amount)),
           kb([btn("🎰 Tenter ma chance", "p:slots:%s" % ctx["user"]["id"]), btn("🏠 Menu", "m:main")]))
 
@@ -1381,7 +1965,7 @@ def acc_tuto(ctx, n=1):
 
 
 # ======================================================================
-# 10. ADMINISTRATION, AIGUILLAGE ET POINT D'ENTRÉE
+# 11. ADMINISTRATION, AIGUILLAGE ET POINT D'ENTRÉE
 # ======================================================================
 
 def is_admin(user):
@@ -1415,9 +1999,9 @@ def _stats(conn):
                      "FROM rounds WHERE status='done' AND created_at > now() - interval '24 hours'").fetchone()
     opened = conn.execute("SELECT count(*) AS n FROM rounds WHERE status='open'").fetchone()["n"]
     return (
-        "📊 <b>STATISTIQUES</b>\n%s\n👥 Joueurs : <b>%s</b>\n💰 Pièces en circulation : <b>%s IC</b>\n"
-        "🎮 Parties (24 h) : <b>%s</b>\n💸 Misé (24 h) : %s IC\n🏦 Résultat maison (24 h) : <b>%s IC</b>\n"
-        "💎 Jackpot : %s IC\n⏳ Parties ouvertes : %s"
+        "📊 <b>STATISTIQUES</b>\n%s\n👥 Joueurs : <b>%s</b>\n💰 Pièces en circulation : <b>%s AC</b>\n"
+        "🎮 Parties (24 h) : <b>%s</b>\n💸 Misé (24 h) : %s AC\n🏦 Résultat maison (24 h) : <b>%s AC</b>\n"
+        "💎 Jackpot : %s AC\n⏳ Parties ouvertes : %s"
     ) % (LINE, n["n"], fmt(n["bal"]), d["n"], fmt(d["bet"]), fmt(d["bet"] - d["pay"]), fmt(jackpot_amount(conn)), opened)
 
 
@@ -1481,7 +2065,7 @@ def admin_command(ctx, cmd, args, msg):
                 if bal is None:
                     bal = target["balance"]
             db_admin_log(conn, aid, cmd, target["id"], str(amount))
-            return say("✅ %s : <b>%s%s IC</b> pour %s\n💰 Nouveau solde : %s IC" % (
+            return say("✅ %s : <b>%s%s AC</b> pour %s\n💰 Nouveau solde : %s AC" % (
                 "Ajouté" if cmd == "give" else "Retiré", "+" if cmd == "give" else "-", fmt(amount),
                 mention(target), fmt(bal)))
         if cmd in ("ban", "unban"):
@@ -1498,7 +2082,7 @@ def admin_command(ctx, cmd, args, msg):
             last = conn.execute("SELECT game, bet, payout FROM rounds WHERE user_id=%s AND status='done' "
                                 "ORDER BY id DESC LIMIT 5", (target["id"],)).fetchall()
             hist = "\n".join("• %s %s → %s" % (r["game"], fmt(r["bet"]), fmt(r["payout"])) for r in last) or "—"
-            return say("👤 %s (<code>%s</code>)%s\n💰 %s IC · ⭐ niv. %s · 🎮 %s parties\n💸 misé %s · 🏆 gagné %s\n%s" % (
+            return say("👤 %s (<code>%s</code>)%s\n💰 %s AC · ⭐ niv. %s · 🎮 %s parties\n💸 misé %s · 🏆 gagné %s\n%s" % (
                 mention(target), target["id"], " ⛔" if target["banned"] else "", fmt(target["balance"]),
                 target["level"], target["games_played"], fmt(target["total_wagered"]), fmt(target["total_won"]), hist))
         if cmd == "setdaily":
@@ -1508,27 +2092,27 @@ def admin_command(ctx, cmd, args, msg):
             db_set_setting(conn, "daily_base", base)
             db_set_setting(conn, "daily_step", step)
             db_admin_log(conn, aid, "setdaily", None, "%s %s" % (base, step))
-            return say("✅ Bonus quotidien : %s IC + %s IC par jour de série." % (fmt(base), fmt(step)))
+            return say("✅ Bonus quotidien : %s AC + %s AC par jour de série." % (fmt(base), fmt(step)))
         if cmd == "setstart":
             v = _pint(tokens[0]) if tokens else None
             if not v:
                 return say("Usage : <code>/setstart 5000</code>")
             db_set_setting(conn, "start_balance", v)
             db_admin_log(conn, aid, "setstart", None, str(v))
-            return say("✅ Capital de départ : %s IC (nouveaux joueurs)." % fmt(v))
+            return say("✅ Capital de départ : %s AC (nouveaux joueurs)." % fmt(v))
         if cmd == "setgame":
             if len(tokens) != 3 or tokens[0] not in GAMES or not _pint(tokens[1]) or not _pint(tokens[2]):
                 return say("Usage : <code>/setgame slots 10 50000</code>\nJeux : %s" % " ".join(GAMES))
             db_set_game_cfg(conn, tokens[0], min=_pint(tokens[1]), max=_pint(tokens[2]))
             db_admin_log(conn, aid, "setgame", None, " ".join(tokens))
-            return say("✅ %s : mise %s à %s IC." % (tokens[0], fmt(_pint(tokens[1])), fmt(_pint(tokens[2]))))
+            return say("✅ %s : mise %s à %s AC." % (tokens[0], fmt(_pint(tokens[1])), fmt(_pint(tokens[2]))))
         if cmd == "setjackpot":
             v = _pint(tokens[0]) if tokens else None
             if not v:
                 return say("Usage : <code>/setjackpot 50000</code>")
             conn.execute("UPDATE jackpot SET amount=%s WHERE id=1", (v,))
             db_admin_log(conn, aid, "setjackpot", None, str(v))
-            return say("✅ Jackpot fixé à %s IC." % fmt(v))
+            return say("✅ Jackpot fixé à %s AC." % fmt(v))
     say(ADMIN_HELP)
 
 
@@ -1555,7 +2139,7 @@ def admin_callback(ctx, data):
         if act == "players":
             rows = conn.execute("SELECT id, first_name, balance, banned FROM users ORDER BY balance DESC LIMIT 15").fetchall()
             txt = "👥 <b>JOUEURS (top 15)</b>\n%s\n" % LINE + "\n".join(
-                "%s<b>%s</b> · %s IC · <code>%s</code>" % ("⛔ " if r["banned"] else "", escape(r["first_name"]), fmt(r["balance"]), r["id"])
+                "%s<b>%s</b> · %s AC · <code>%s</code>" % ("⛔ " if r["banned"] else "", escape(r["first_name"]), fmt(r["balance"]), r["id"])
                 for r in rows)
             return tg_edit(chat, mid, txt, kb([btn("⬅️", "a:panel")]))
         if act == "games":
@@ -1667,7 +2251,7 @@ def on_message(msg):
         if chat["type"] in ("group", "supergroup"):
             _leave(chat["id"])
         elif chat["type"] == "private":
-            tg_send(chat["id"], "🔒 <b>INFINITY CASINO</b> est un club privé.\nCe bot n'est pas disponible ici.")
+            tg_send(chat["id"], "🔒 <b>AURUM CASINO</b> est un club privé.\nCe bot n'est pas disponible ici.")
         return
     if cmd in ADMIN_CMDS:
         if user["id"] == ADMIN_ID:
@@ -1792,7 +2376,7 @@ class handler(BaseHTTPRequestHandler):
         self.wfile.write(text.encode())
 
     def do_GET(self):
-        self._reply(200, "INFINITY CASINO est en ligne ♾️")
+        self._reply(200, "AURUM CASINO est en ligne 👑")
 
     def do_POST(self):
         # 1) Vérifie que la requête vient bien de Telegram (secret du webhook)
