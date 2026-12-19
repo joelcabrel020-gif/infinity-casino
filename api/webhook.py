@@ -53,6 +53,9 @@ WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 CRON_SECRET = os.environ.get("CRON_SECRET", "").strip()
 OWNER_ID = _env_int("ADMIN_ID")
+# Comptes autorisés à AJOUTER le bot dans un groupe ou un canal (utile si le compte principal est restreint par Telegram).
+# Ils n'ont aucun autre pouvoir : seul le propriétaire commande le bot.
+ADDER_IDS = {int(x) for x in re.split(r"[,\s;]+", os.environ.get("ADDER_IDS", "")) if x.strip().lstrip("-").isdigit()}
 TIMEZONE = os.environ.get("TIMEZONE", "Europe/Paris").strip() or "Europe/Paris"
 
 BRAND = "🟢 <b>ANIME GALAXY MANAGER</b>"
@@ -3093,7 +3096,7 @@ def on_my_chat_member(ev):
         return
     title = escape(chat.get("title") or str(chat["id"]))
     if status in ("member", "administrator"):
-        if not OWNER_ID or who["id"] != OWNER_ID:
+        if not OWNER_ID or (who["id"] != OWNER_ID and who["id"] not in ADDER_IDS):
             _notify_owner("🚨 <b>%s</b> (%s) a tenté de m'ajouter dans « %s ». Je quitte ce groupe." % (uname(who), who["id"], title))
             try:
                 tg_call("leaveChat", chat_id=chat["id"])
@@ -3101,6 +3104,8 @@ def on_my_chat_member(ev):
                 pass
             return
         space_register(chat, who["id"])
+        if who["id"] != OWNER_ID:
+            title += " (ajouté par un compte autorisé)"
         if status == "administrator":
             if chat["type"] == "channel":
                 missing = [] if new.get("can_post_messages") else ["publier des messages"]
