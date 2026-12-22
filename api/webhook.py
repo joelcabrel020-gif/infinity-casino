@@ -2778,6 +2778,19 @@ def ai_private(msg):
     ai_reply(msg["chat"]["id"], msg, system, (msg.get("text") or "")[:1500], msg["from"]["id"])
 
 
+def key_hint(status, msg):
+    low = (msg or "").lower()
+    if status in (400, 401, 403) and ("key" in low or status in (401, 403)):
+        return "clé refusée par Google : crée une nouvelle clé (format AQ.…) sur aistudio.google.com/apikey, dans un nouveau projet si besoin"
+    if status == 429 or "quota" in low or "exhausted" in low:
+        return "quota atteint (réessaie plus tard ou ajoute d'autres clés)"
+    if status == 404:
+        return "modèle introuvable (change de modèle dans le menu IA)"
+    if status == 0:
+        return "Google injoignable pour le moment"
+    return "erreur %s" % status
+
+
 def ai_test():
     """Teste chaque clé. -> lignes de texte."""
     out = []
@@ -2785,11 +2798,17 @@ def ai_test():
         status, res = http_json("%s/models/%s:generateContent" % (GEM_BASE, ai_model()),
                                 {"contents": [{"role": "user", "parts": [{"text": "Réponds seulement : ok"}]}], "generationConfig": {"maxOutputTokens": 20}},
                                 {"x-goog-api-key": k}, timeout=25)
+        err = (res.get("error") or {}).get("message", "") if isinstance(res, dict) else ""
+        if status == 404 and ai_discover(k):
+            status, res = http_json("%s/models/%s:generateContent" % (GEM_BASE, ai_model()),
+                                    {"contents": [{"role": "user", "parts": [{"text": "Réponds seulement : ok"}]}], "generationConfig": {"maxOutputTokens": 20}},
+                                    {"x-goog-api-key": k}, timeout=25)
+            err = (res.get("error") or {}).get("message", "") if isinstance(res, dict) else ""
         if status == 200 and res.get("candidates"):
             out.append("✅ %s : fonctionne" % mask(k))
             _key_bad.pop(k, None)
         else:
-            out.append("❌ %s : %s %s" % (mask(k), status, escape(((res.get("error") or {}).get("message") or "")[:80])))
+            out.append("❌ %s : %s\n<i>%s</i>" % (mask(k), key_hint(status, err), escape(err[:110])))
     return out or ["Aucune clé enregistrée."]
 
 
@@ -3530,7 +3549,7 @@ def page_ai_global():
     text = ("%s\n%s\n🤖 <b>Intelligence artificielle</b>\nModèle : <code>%s</code>\nClés Google AI Studio : <b>%d</b>\n" % (BRAND, LINE, escape(ai_model()), len(keys)))
     text += "".join("%d. <code>%s</code>\n" % (i + 1, mask(k)) for i, k in enumerate(keys))
     text += ("\nPlusieurs clés = rotation automatique : si l'une est saturée, le bot passe à la suivante.\n"
-             "Obtiens une clé gratuite sur <b>aistudio.google.com/apikey</b> (compte Google). La clé que tu m'envoies est effacée de la conversation.")
+             "Obtiens une clé gratuite sur <b>aistudio.google.com/apikey</b> (compte Google) : crée une <b>nouvelle clé</b> (format <code>AQ.…</code>). Depuis septembre 2026, Google refuse les anciennes clés « standard ». La clé que tu m'envoies est effacée de la conversation.")
     rows = [[btn("➕ Ajouter une clé", "ed:0:aik"), btn("🧪 Tester", "ak:t:0")]]
     for i, k in enumerate(keys):
         rows.append([btn("🗑 Supprimer %s" % mask(k), "ak:d:%d" % i)])
@@ -3617,7 +3636,7 @@ STATE_PROMPTS = {
     "rect": ("Envoie le <b>texte de l'annonce</b> (HTML autorisé, 900 caractères max).\nVariables : {groupe} {canal}", None),
     "recs": ("Quand publier l'annonce ? Exemples : <code>+2h</code> · <code>18:30</code> · <code>20/12 18:30</code>", None),
     "poola": ("Envoie les <b>messages à ajouter</b>. Sépare-les par une ligne contenant seulement <code>---</code>.", None),
-    "aik": ("Envoie ta <b>clé Google AI Studio</b> (elle commence souvent par <code>AIza</code>). Tu peux en envoyer <b>plusieurs dans le même message</b> (une par ligne). Je supprime ton message juste après.", None),
+    "aik": ("Envoie ta <b>clé Google AI Studio</b>, en entier : les nouvelles clés commencent par <code>AQ.</code> (elles contiennent un point), les anciennes par <code>AIza</code>. Tu peux en envoyer <b>plusieurs dans le même message</b> (une par ligne). Je supprime ton message juste après.", None),
     "aim": ("Envoie le <b>nom du modèle</b> (ex. <code>gemini-flash-latest</code>) ou <code>auto</code> pour revenir au choix automatique.", None),
     "aip": ("Envoie tes <b>consignes spéciales</b> pour Galaxy (ton, sujets favoris…, 500 caractères max) ou <code>-</code> pour effacer.", None),
     "logc": ("Envoie l'<b>identifiant</b> du canal ou du groupe qui recevra le journal (je dois y être administrateur), ou <b>transfère-moi un de ses messages</b>.", None),
@@ -3666,9 +3685,11 @@ def handle_state_input(msg, kind, data):
                 tg_call("deleteMessage", chat_id=msg["chat"]["id"], message_id=msg["message_id"])
             except TelegramError:
                 pass
-            found = re.findall(r"[A-Za-z0-9_\-]{20,100}", text)
-            if not found or len(text.split()) != len(found) and not re.fullmatch(r"[\sA-Za-z0-9_\-,;]+", text):
-                return tg_send(OWNER_ID, "Cette clé ne ressemble pas à une clé valide. Réessaie ou /annuler.")
+            toks = [t for t in re.split(r"[\s,;]+", text) if t]
+            found = [t for t in toks if re.fullmatch(r"[A-Za-z0-9_\-.]{20,250}", t)]
+            if not found or len(found) != len(toks):
+                return tg_send(OWNER_ID, "Cette clé ne ressemble pas à une clé valide (elle doit faire 20 caractères ou plus, sans espace). "
+                                         "Colle-la en entier, y compris le début <code>AQ.</code> ou <code>AIza</code>. Réessaie ou /annuler.")
             for k in found:
                 ai_key_add(k)
             state_clear(OWNER_ID)
@@ -3819,6 +3840,8 @@ def panel_callback(cb, data):
     if chat_id == 0:
         if k == "ed":
             return start_state(cb, 0, p[2])
+        if k == "xx":
+            state_clear(OWNER_ID)
         tg_answer(cb["id"])
         return panel_show(cb, *page_ai_global())
     sp = space_get(chat_id, force=True) if chat_id else None
