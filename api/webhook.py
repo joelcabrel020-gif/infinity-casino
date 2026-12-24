@@ -1188,7 +1188,7 @@ def moderate(sp, msg, edited=False):
 # ======================================================================
 
 def welcome_buttons(sp):
-    rows = [[btn("📜 Règles", url=rules_link(sp["chat_id"]))]]
+    rows = [[btn("📜 Règles", url=rules_link(sp["chat_id"])), btn("🎮 Les jeux", "x:j")]]
     links = sp["settings"].get("links") or []
     row = []
     for l in links:
@@ -1627,6 +1627,7 @@ def maybe_run_jobs():
     if time.time() - _jobs_checked[0] > 25:
         try:
             run_due_jobs(5)
+            extras_tick()
         except Exception:  # noqa: BLE001
             traceback.print_exc()
 
@@ -2794,7 +2795,7 @@ def ai_group_message(sp, msg, lvl):
     text = msg.get("text") or ""
     q = ai_trigger(sp, msg, text) if text else None
     if not q:
-        return
+        return bavard(sp, msg, text) if text else None
     uid = msg["from"]["id"]
     ok, why = ai_allowed(sp, uid, lvl)
     if not ok:
@@ -4404,6 +4405,10 @@ def on_callback(update, cb):
             return cb_joinreq(cb, int(c), int(u))
         if data.startswith("an:s:"):
             return cb_anime(cb, int(data.split(":")[2]))
+        if data == "x:j":
+            return tg_answer(cb["id"], GAMES_POPUP, True)
+        if data.startswith("x:c:"):
+            return cb_card(cb, int(data.split(":")[2]))
         if data.startswith("ru:"):
             return cb_rules(cb, int(data.split(":")[1]))
         if data.startswith("rp:"):
@@ -4447,6 +4452,360 @@ def process_update(update):
             on_join_request(update["chat_join_request"])
 
 
+# ---------- animation du groupe : promo, bavard, tag, duel, cartes, alertes ----------
+
+def kv_one(key, default=None):
+    with db_tx() as conn:
+        return kv_get(conn, key, default)
+
+
+def kv_put(key, value):
+    with db_tx() as conn:
+        kv_set(conn, key, value)
+
+
+def cmd_promo(msg, sp, lvl, args):
+    drop_cmd(msg)
+    a = args.lower().split()
+    if a[:1] == ["off"]:
+        space_set(sp["chat_id"], promo_on=False)
+        return say(msg, "📣 Promo désactivée.", sp=sp)
+    if a[:1] in (["on"], ["test"]) and not sp["settings"].get("links"):
+        return say(msg, "Ajoute d'abord les boutons de liens VOSTFR et VF dans /admin (accueil).", sp=sp)
+    if a[:1] == ["test"]:
+        return promo_send(sp)
+    if a[:1] == ["on"]:
+        h = max(1, min(168, int(a[1]))) if len(a) > 1 and a[1].isdigit() else 12
+        space_set(sp["chat_id"], promo_on=True, promo_h=h)
+        return say(msg, "📣 Promo activée : au plus une toutes les %d h, seulement si le groupe est actif." % h, sp=sp)
+    say(msg, "Utilisation : <code>/promo on 12</code>, <code>/promo off</code>, <code>/promo test</code>", sp=sp)
+
+
+def promo_send(sp):
+    cid = sp["chat_id"]
+    kb = kbd(*[[btn(l["t"][:30], url=l["u"])] for l in sp["settings"]["links"]])
+    text = random.choice(("<b>Envie de ne rater aucune sortie ?</b>\nAbonne-toi à nos canaux VOSTFR et VF.",
+                          "<b>Anime Galaxy, c'est aussi nos canaux.</b>\nChoisis ta version : VOSTFR ou VF."))
+    m = send_banner(cid, text, kb)
+    old = kv_one("promo:%d" % cid) or {}
+    if old.get("id"):
+        attempt(tg_delete, cid, [old["id"]])
+    kv_put("promo:%d" % cid, {"id": m["message_id"], "at": time.time()})
+
+
+def cmd_bavard(msg, sp, lvl, args):
+    drop_cmd(msg)
+    a = args.strip().lower()
+    if a not in ("on", "off"):
+        return say(msg, "Utilisation : <code>/bavard on</code> ou <code>/bavard off</code>", sp=sp)
+    space_set(sp["chat_id"], bavard_on=a == "on")
+    extra = "" if sp["settings"]["ai_on"] else " Active aussi 🤖 Conversation IA dans /admin."
+    say(msg, "💬 Mode bavard %s.%s" % ("activé" if a == "on" else "désactivé", extra), sp=sp)
+
+
+def bavard(sp, msg, text):
+    """Intervention spontanée : rare, au plus une toutes les 10 min et 20 par jour."""
+    if not sp["settings"].get("bavard_on") or len(text) < 15 or text.startswith("/") or msg.get("reply_to_message"):
+        return
+    if not re.search(r"\?|anim[eé]|manga|épisode|saison|perso", text, re.I) or random.random() > 0.5:
+        return
+    key, day = "bav:%d" % sp["chat_id"], now_local().strftime("%Y%m%d")
+    s = kv_one(key) or {}
+    n = s.get("n", 0) if s.get("day") == day else 0
+    if time.time() - s.get("at", 0) < 600 or n >= 20:
+        return
+    kv_put(key, {"at": time.time(), "day": day, "n": n + 1})
+    out = ai_chat(ai_system(sp, "\nOn ne t'a pas interpellé. Interviens naturellement en une ou deux phrases. "
+                                "Si tu n'as rien d'utile à dire, réponds exactement RIEN."), [], text[:500], tools=False)
+    if out and out.strip().strip(".").upper() != "RIEN":
+        tg_call("sendMessage", chat_id=sp["chat_id"], text=AI_MARK + out[:700],
+                reply_parameters={"message_id": msg["message_id"], "allow_sending_without_reply": True})
+
+
+def cmd_tous(msg, sp, lvl, args):
+    cid, uid = sp["chat_id"], msg["from"]["id"]
+    drop_cmd(msg)
+    if lvl < 2 and (tg_member(cid, uid) or {}).get("status") not in ("creator", "administrator"):
+        return say(msg, "⛔ Réservé aux administrateurs.", sp=sp, ttl=8)
+    if time.time() - kv_one("tous:%d" % cid, 0) < 600:
+        return say(msg, "⏳ Un appel général toutes les 10 minutes.", sp=sp, ttl=8)
+    with db_tx() as conn:
+        rows = conn.execute("SELECT user_id, first_name FROM activity WHERE chat_id=%s ORDER BY last_seen DESC LIMIT 100", (cid,)).fetchall()
+    if not rows:
+        return say(msg, "Je n'ai encore vu aucun membre écrire.", sp=sp)
+    kv_put("tous:%d" % cid, time.time())
+    head = "📢 <b>%s</b>\n" % escape(args.strip()[:300] or "Appel à tous")
+    for i in range(0, len(rows), 5):
+        tg_send(cid, head + " · ".join(mention({"id": r["user_id"], "first_name": r["first_name"] or "membre"}) for r in rows[i:i + 5]))
+        head = ""
+
+
+def cmd_duel(msg, sp, lvl, args):
+    drop_cmd(msg)
+    cid = sp["chat_id"]
+    if time.time() - kv_one("duel:%d" % cid, 0) < 600:
+        return say(msg, "⏳ Un duel toutes les 10 minutes.", sp=sp, ttl=8)
+    media = (((anilist(Q_TREND, {}, 3600) or {}).get("Page") or {}).get("media")) or []
+    if len(media) < 2:
+        return say(msg, "Duel indisponible pour le moment.", sp=sp)
+    kv_put("duel:%d" % cid, time.time())
+    tg_call("sendPoll", chat_id=cid, question="⚔️ Duel : lequel gagne ?", is_anonymous=False,
+            options=[{"text": al_title(m["title"])[:100]} for m in random.sample(media, 2)])
+
+
+Q_CHAR = ("query($p:Int){Page(page:$p,perPage:1){characters(sort:FAVOURITES_DESC){id name{full} image{large} "
+          "media(perPage:1){nodes{title{romaji english} isAdult}}}}}")
+
+
+def cmd_carte(msg, sp, lvl, args):
+    drop_cmd(msg)
+    cid = sp["chat_id"]
+    if time.time() - kv_one("cardt:%d" % cid, 0) < 900:
+        return say(msg, "⏳ La prochaine carte arrive bientôt (une toutes les 15 min).", sp=sp, ttl=8)
+    d = anilist(Q_CHAR, {"p": random.randint(1, 500)}, 86400)
+    c = ((((d or {}).get("Page") or {}).get("characters")) or [None])[0]
+    nodes = ((c or {}).get("media") or {}).get("nodes") or []
+    if not c or not nodes or nodes[0].get("isAdult"):
+        return say(msg, "Aucune carte cette fois, réessaie.", sp=sp, ttl=8)
+    name, anime = c["name"]["full"], al_title(nodes[0]["title"])
+    tg_send_photo(cid, c["image"]["large"], "🎴 <b>%s</b>\n%s" % (escape(name), escape(anime)),
+                  kbd([btn("Capturer", "x:c:%d" % c["id"])]))
+    kv_put("card:%d" % cid, {"id": c["id"], "name": name})
+    kv_put("cardt:%d" % cid, time.time())
+
+
+def cb_card(cb, card_id):
+    cid, u = cb["message"]["chat"]["id"], cb["from"]
+    with db_tx() as conn:    # suppression atomique : un seul gagnant
+        r = conn.execute("DELETE FROM kv WHERE key=%s AND value->>'id'=%s RETURNING value", ("card:%d" % cid, str(card_id))).fetchone()
+        if r:
+            key = "col:%d:%d" % (cid, u["id"])
+            kv_set(conn, key, (kv_get(conn, key, []) + [r["value"]["name"]])[-200:])
+    if not r:
+        return tg_answer(cb["id"], "Trop tard, cette carte est partie.")
+    tg_answer(cb["id"], "Carte capturée !")
+    tg_send(cid, "🎴 %s capture <b>%s</b>." % (mention(u), escape(r["value"]["name"])))
+
+
+def cmd_collection(msg, sp, lvl, args):
+    drop_cmd(msg)
+    cards = kv_one("col:%d:%d" % (sp["chat_id"], msg["from"]["id"])) or []
+    say(msg, "🎴 %s : <b>%d</b> carte(s)\n%s" % (mention(msg["from"]), len(cards), escape(", ".join(cards[-30:])) or "Lance /carte !"), sp=sp, ttl=60)
+
+
+Q_NEXT = "query($id:Int){Media(id:$id){nextAiringEpisode{airingAt episode}}}"
+
+
+def next_episode(media_id):
+    d = anilist(Q_NEXT, {"id": media_id}, 1800)
+    return ((d or {}).get("Media") or {}).get("nextAiringEpisode") or {}
+
+
+def cmd_suivre(msg, sp, lvl, args):
+    drop_cmd(msg)
+    m = al_search(args) if args.strip() else None
+    if not m:
+        return say(msg, "Utilisation : <code>/suivre nom de l'animé</code>", sp=sp, ttl=15)
+    n, key, mid = next_episode(m["id"]), "follow:%d" % sp["chat_id"], str(m["id"])
+    title = al_title(m["title"])
+    if not n:
+        return say(msg, "Aucun prochain épisode annoncé pour <b>%s</b>." % escape(title), sp=sp, ttl=20)
+    data = kv_one(key) or {}
+    if mid not in data and len(data) >= 30:
+        return say(msg, "Le groupe suit déjà 30 animés.", sp=sp)
+    f = data.setdefault(mid, {"t": title, "at": n["airingAt"], "ep": n["episode"], "u": []})
+    if msg["from"]["id"] not in f["u"]:
+        f["u"].append(msg["from"]["id"])
+    kv_put(key, data)
+    say(msg, "🔔 %s suit <b>%s</b> (épisode %d le %s, diffusion japonaise)." % (
+        mention(msg["from"]), escape(title), f["ep"], al_date(f["at"]).strftime("%d/%m à %H:%M")), sp=sp, ttl=30)
+
+
+def cmd_nepassuivre(msg, sp, lvl, args):
+    drop_cmd(msg)
+    key, uid, q = "follow:%d" % sp["chat_id"], msg["from"]["id"], args.strip().lower()
+    data = kv_one(key) or {}
+    hit = [k for k, f in data.items() if uid in f["u"] and q and q in f["t"].lower()]
+    for k in hit:
+        data[k]["u"].remove(uid)
+        if not data[k]["u"]:
+            del data[k]
+    kv_put(key, data)
+    say(msg, "🔕 Alerte retirée." if hit else "Je n'ai pas trouvé cet animé dans tes suivis (voir /suivis).", sp=sp, ttl=15)
+
+
+def cmd_suivis(msg, sp, lvl, args):
+    drop_cmd(msg)
+    data = kv_one("follow:%d" % sp["chat_id"]) or {}
+    mine = [escape(f["t"]) for f in data.values() if msg["from"]["id"] in f["u"]]
+    say(msg, "🔔 Tes suivis :\n" + ("\n".join(mine) or "aucun"), sp=sp, ttl=40)
+
+
+_extras_at = [0.0]
+
+
+def extras_tick():
+    """Promo et alertes d'épisodes, au plus toutes les 5 minutes."""
+    if time.time() - _extras_at[0] < 300:
+        return
+    _extras_at[0] = time.time()
+    try:
+        register_menu()
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+    for row in all_spaces():
+        if row["type"] != "group" or not row["active"]:
+            continue
+        try:
+            cid = row["chat_id"]
+            sp = space_get(cid)
+            st = sp["settings"]
+            if st.get("promo_on") and st.get("links"):
+                last = (kv_one("promo:%d" % cid) or {}).get("at", 0)
+                if time.time() - last >= st.get("promo_h", 12) * 3600 and db_exec_one(
+                        "SELECT 1 AS x FROM activity WHERE chat_id=%s AND last_seen > to_timestamp(%s) LIMIT 1", (cid, last)):
+                    promo_send(sp)
+            if st.get("tips_on", True):
+                send_tip(sp)
+            data = kv_one("follow:%d" % cid) or {}
+            changed = False
+            for mid, f in list(data.items()):
+                if time.time() < f["at"]:
+                    continue
+                tg_send(cid, "🔔 <b>%s</b> : épisode %d diffusé au Japon.\n%s" % (
+                    escape(f["t"]), f["ep"], " ".join(mention({"id": u, "first_name": "•"}) for u in f["u"][:20])))
+                n = next_episode(int(mid))
+                if n and n["episode"] > f["ep"]:
+                    f["at"], f["ep"] = n["airingAt"], n["episode"]
+                else:
+                    del data[mid]
+                changed = True
+            if changed:
+                kv_put("follow:%d" % cid, data)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+
+
+def cmd_nouveautes(msg, sp, lvl, args):
+    drop_cmd(msg)
+    say(msg, "✨ <b>Animation</b>\n/carte · une carte à capturer\n/collection · tes cartes\n/duel · vote entre deux animés\n"
+             "/suivre titre · alerte d'épisode\n/suivis · /nepassuivre titre\n\n<b>Administrateurs</b>\n/tous message\n"
+             "/promo on 12 · off · test\n/bavard on · off\n/astuces on · off\n/canaux on · off", sp=sp, ttl=60)
+
+
+COMMANDS.update({
+    "promo": (3, cmd_promo), "bavard": (3, cmd_bavard), "tous": (1, cmd_tous), "duel": (1, cmd_duel),
+    "carte": (1, cmd_carte), "collection": (1, cmd_collection), "suivre": (1, cmd_suivre),
+    "nepassuivre": (1, cmd_nepassuivre), "suivis": (1, cmd_suivis), "nouveautes": (1, cmd_nouveautes),
+})
+
+
+# ---------- annonces des jeux, bouton dans les canaux, menu « / » ----------
+
+MENU_MEMBERS = (
+    "rules:Lire les règles|carte:Capturer un personnage|collection:Voir tes cartes|duel:Voter entre deux animés|"
+    "suivre:Alerte pour un animé|suivis:Tes alertes|nepassuivre:Retirer une alerte|anime:Fiche d'un animé|"
+    "sorties:Les sorties|calendrier:Calendrier des épisodes|tendances:Animés du moment|hasard:Animé au hasard|"
+    "galaxy:Parler à Galaxy|suggest:Proposer un animé|rang:Ton rang|top:Classement|notes:Notes du groupe|"
+    "report:Signaler un message|nouveautes:Découvrir les jeux")
+MENU_ADMINS = (
+    "moderation:Aide modération|warn:Avertir|unwarn:Retirer un avertissement|warnings:Voir les avertissements|"
+    "mute:Rendre muet|unmute:Rendre la parole|kick:Expulser|ban:Bannir|unban:Débannir|del:Supprimer un message|"
+    "purge:Supprimer jusqu'ici|lock:Verrouiller|unlock:Déverrouiller|pin:Épingler|unpin:Désépingler|poll:Sondage|"
+    "quiz:Quiz|stats:Statistiques|tous:Appeler tout le monde|promo:Promo des canaux|bavard:Mode bavard|"
+    "astuces:Rappels des jeux|canaux:Bouton groupe dans les canaux|admin:Panneau de gestion|announce:Annonce")
+MENU_VERSION = 1
+GAMES_POPUP = ("/carte : capturer un personnage\n/collection : tes cartes\n/duel : vote\n"
+               "/suivre nom : alerte d'épisode\n/nouveautes : tout voir")
+TIPS = ("🎴 Un personnage à attraper : tape /carte. Le premier qui touche « Capturer » le garde.",
+        "⚔️ Lance /duel et départagez deux animés.",
+        "🔔 /suivre suivi du nom d'un animé : sois prévenu à chaque épisode.",
+        "🎲 Envie de découvrir ? Tape /hasard.")
+
+
+def register_menu():
+    if kv_one("menu_v") == MENU_VERSION:
+        return
+
+    def cmds(txt):
+        return [dict(zip(("command", "description"), x.split(":", 1))) for x in txt.split("|")]
+
+    tg_call("setMyCommands", commands=cmds(MENU_MEMBERS), scope={"type": "all_group_chats"})
+    tg_call("setMyCommands", commands=cmds(MENU_MEMBERS + "|" + MENU_ADMINS), scope={"type": "all_chat_administrators"})
+    kv_put("menu_v", MENU_VERSION)
+
+
+def send_tip(sp):
+    cid = sp["chat_id"]
+    old = kv_one("tip:%d" % cid) or {}
+    if time.time() - old.get("at", 0) < 86400 or not db_exec_one(
+            "SELECT 1 AS x FROM activity WHERE chat_id=%s AND last_seen > to_timestamp(%s) LIMIT 1", (cid, old.get("at", 0))):
+        return
+    m = tg_send(cid, TIPS[old.get("n", 0) % len(TIPS)])
+    if old.get("id"):
+        attempt(tg_delete, cid, [old["id"]])
+    kv_put("tip:%d" % cid, {"at": time.time(), "id": m["message_id"], "n": old.get("n", 0) + 1})
+
+
+def cmd_astuces(msg, sp, lvl, args):
+    drop_cmd(msg)
+    on = args.strip().lower() != "off"
+    space_set(sp["chat_id"], tips_on=on)
+    say(msg, "💡 Rappels des jeux %s (un par jour au plus)." % ("activés" if on else "désactivés"), sp=sp)
+
+
+def cmd_canaux(msg, sp, lvl, args):
+    drop_cmd(msg)
+    on = args.strip().lower() != "off"
+    try:
+        link = tg_call("createChatInviteLink", chat_id=sp["chat_id"], name="canaux")["invite_link"] if on else None
+    except TelegramError:
+        return say(msg, "Donne-moi le droit d'inviter des membres, puis réessaie /canaux on.", sp=sp)
+    kv_put("joinlink", link or "off")
+    say(msg, "📺 Bouton vers le groupe sous mes posts des canaux %s." % ("activé" if on else "désactivé"), sp=sp)
+
+
+def join_link():
+    """Lien du groupe : créé automatiquement la première fois ; « off » si désactivé."""
+    link = kv_one("joinlink")
+    if link is None:
+        for row in all_spaces():
+            if row["type"] == "group" and row["active"]:
+                link = tg_call("createChatInviteLink", chat_id=row["chat_id"], name="canaux")["invite_link"]
+                kv_put("joinlink", link)
+                break
+    return link if link and link != "off" else None
+
+
+def add_group_button(m):
+    """Ajoute le bouton « groupe » à un post du bot dans un canal, sans toucher aux boutons existants."""
+    try:
+        if not isinstance(m, dict) or (m.get("chat") or {}).get("type") != "channel":
+            return
+        link = join_link()
+        if link:
+            rows = list((m.get("reply_markup") or {}).get("inline_keyboard") or [])
+            rows.append([{"text": "🎮 Le groupe : cartes et duels", "url": link}])
+            tg_call("editMessageReplyMarkup", chat_id=m["chat"]["id"], message_id=m["message_id"],
+                    reply_markup={"inline_keyboard": rows})
+    except Exception:  # noqa: BLE001  (le post reste publié même sans le bouton)
+        traceback.print_exc()
+
+
+def with_group_button(send):
+    def wrapped(method, *args, **kwargs):
+        m = send(method, *args, **kwargs)
+        if method.startswith("send"):
+            add_group_button(m)
+        return m
+    return wrapped
+
+
+tg_call = with_group_button(tg_call)
+tg_upload = with_group_button(tg_upload)
+COMMANDS.update({"astuces": (3, cmd_astuces), "canaux": (3, cmd_canaux)})
+
+
 class handler(BaseHTTPRequestHandler):
     """Point d'entrée Vercel : Telegram envoie ici chaque événement (webhook)."""
 
@@ -4471,6 +4830,7 @@ class handler(BaseHTTPRequestHandler):
                 n += done
                 if done < 20:
                     break
+            extras_tick()
             daily = daily_maintenance()
             self._reply(200, "ok jobs=%d daily=%s" % (n, daily))
         except Exception:
