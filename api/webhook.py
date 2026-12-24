@@ -12,7 +12,9 @@ Sommaire :
 import hashlib
 import hmac
 import io
+import http.client
 import json
+import socket
 import math
 import os
 import random
@@ -73,7 +75,7 @@ DEFAULTS = {
     "repeat_max": 3, "mention_max": 5, "max_len": 1500, "max_run": 12, "max_emoji": 25,
     "newbie_hours": 24, "captcha_min": 3,
     "warn_limit": 3, "warn_action": "mute", "warn_action_min": 1440, "warn_expire_days": 30,
-    "notice_ttl": 30, "welcome_ttl": 0, "welcome_image": True,
+    "notice_ttl": 30, "welcome_ttl": 300, "welcome_image": True,
     "locked": False, "links": [], "join_auto": True, "invites": [], "pool_on": False, "pool_every": 1440,
     "recruit": {}, "locks": [], "bad_action": "warn", "antiraid": True, "raid_joins": 15, "raid_secs": 60, "raid_lock_min": 15,
     "raid_until": 0, "night_on": False, "night_from": "23:00", "night_to": "07:00", "log_chat": None,
@@ -237,15 +239,25 @@ class TelegramError(Exception):
 
 
 def _post(url, data, headers, timeout):
-    req = urllib.request.Request(url, data=data, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.load(r)
-    except urllib.error.HTTPError as e:
+    # on ne rejoue que ce qui ne peut pas créer de doublon
+    safe = url.rsplit("/", 1)[-1].startswith(("answer", "edit", "delete", "get", "ban", "unban", "restrict", "pin", "unpin"))
+    for i in range(3):
         try:
-            return json.loads(e.read() or b"{}")
-        except ValueError:
-            return {}
+            req = urllib.request.Request(url, data=data, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            try:
+                return json.loads(e.read() or b"{}")
+            except ValueError:
+                return {}
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            why = getattr(e, "reason", e)
+            unsent = isinstance(why, socket.gaierror) or getattr(why, "errno", None) in (99, 101, 111)
+            if i < 2 and (safe or unsent):
+                time.sleep(0.4 * (i + 1))
+                continue
+            return {"description": "réseau momentanément indisponible"}
 
 
 def tg_call(method, **params):
@@ -1176,7 +1188,7 @@ def moderate(sp, msg, edited=False):
 # ======================================================================
 
 def welcome_buttons(sp):
-    rows = [[btn("📜 Règles", "ru:%d" % sp["chat_id"])]]
+    rows = [[btn("📜 Règles", url=rules_link(sp["chat_id"]))]]
     links = sp["settings"].get("links") or []
     row = []
     for l in links:
@@ -1205,6 +1217,13 @@ def send_welcome(sp, user):
     except TelegramError:
         return
     ttl = int(sp["settings"]["welcome_ttl"])
+    if m:
+        with db_tx() as conn:
+            key = "welcome:%d" % sp["chat_id"]
+            old = kv_get(conn, key)
+            kv_set(conn, key, m["message_id"])
+            if old:
+                job_add(conn, "del", {"chat_id": sp["chat_id"], "ids": [old]})
     if ttl > 0 and m:
         with db_tx() as conn:
             job_add(conn, "del", {"chat_id": sp["chat_id"], "ids": [m["message_id"]]}, in_seconds=ttl)
@@ -1457,13 +1476,26 @@ def cb_captcha(cb, chat_id, uid):
 _rules_last = {}
 
 
+def rules_link(chat_id):
+    return "https://t.me/%s?start=r%d" % (tg_me().get("username", ""), chat_id)
+
+
 def cb_rules(cb, chat_id):
-    tg_answer(cb["id"])
-    sp = space_get(chat_id)
-    if not sp or time.time() - _rules_last.get(chat_id, 0) < 15:
-        return
-    _rules_last[chat_id] = time.time()
-    notice(sp, chat_id, "📜 <b>Règles de %s</b>\n%s\n%s" % (escape(sp["title"]), LINE, sp["rules"] or DEFAULT_RULES), ttl=90)
+    try:
+        tg_call("answerCallbackQuery", callback_query_id=cb["id"], url=rules_link(chat_id))
+    except TelegramError:
+        pass
+
+
+def send_rules_private(msg):
+    """/start r<groupe> : ouvert à tous, les règles arrivent en privé."""
+    m = re.fullmatch(r"/start r(-\d{5,20})", (msg.get("text") or "").strip())
+    if not m:
+        return False
+    sp = space_get(int(m.group(1)))
+    if sp and sp["active"]:
+        tg_send(msg["chat"]["id"], "<b>Règles · %s</b>\n%s\n%s" % (escape(sp["title"]), LINE, sp["rules"] or DEFAULT_RULES))
+    return True
 
 
 # ---------- tâches planifiées ----------
@@ -1703,8 +1735,8 @@ def help_text(lvl):
 # ---------- commandes pour tous ----------
 
 def cmd_rules(msg, sp, lvl, args):
-    notice(sp, msg["chat"]["id"], "📜 <b>Règles de %s</b>\n%s\n%s" % (escape(sp["title"]), LINE, sp["rules"] or DEFAULT_RULES),
-           ttl=90)
+    drop_cmd(msg)
+    say(msg, "📜 Les règles s'ouvrent en privé.", kbd([btn("Lire les règles", url=rules_link(sp["chat_id"]))]), sp=sp, ttl=20)
 
 
 def cmd_id(msg, sp, lvl, args):
@@ -2169,12 +2201,21 @@ def cmd_admin_group(msg, sp, lvl, args):
     say(msg, "🌌 Le panneau d'administration s'ouvre en privé :", kbd([btn("🛠 Ouvrir le panneau", url=link)]), sp=sp, ttl=30)
 
 
+def cmd_moderation(msg, sp, lvl, args):
+    drop_cmd(msg)
+    say(msg, "🛡️ <b>Modération</b> (en réponse au message du membre)\n%s\n/warn motif · avertir\n/mute 30m motif · rendre muet\n"
+             "/unmute · rendre la parole\n/kick motif · expulser\n/ban 7j motif · bannir (sans durée : définitif)\n/unban · débannir\n"
+             "/del · supprimer le message\n/purge · supprimer jusqu'ici\n/lock 1h · fermer le groupe\n/unlock · rouvrir\n"
+             "/warnings · voir les avertissements" % LINE, sp=sp, ttl=60)
+
+
 # nom -> (niveau minimum, fonction)
 COMMANDS = {
     "rules": (1, cmd_rules), "regles": (1, cmd_rules), "règles": (1, cmd_rules),
     "id": (1, cmd_id), "report": (1, cmd_report), "signaler": (1, cmd_report),
     "suggest": (1, cmd_suggest), "suggestion": (1, cmd_suggest), "proposer": (1, cmd_suggest),
     "warnings": (1, cmd_warnings), "avertissements": (1, cmd_warnings),
+    "moderation": (2, cmd_moderation), "mod": (2, cmd_moderation),
     "warn": (2, cmd_warn), "unwarn": (2, cmd_unwarn),
     "ban": (2, lambda m, s, l, a: _sanction(m, s, l, a, "ban", "<code>/ban 7j motif</code>")),
     "unban": (2, lambda m, s, l, a: _sanction(m, s, l, a, "unban", "<code>/unban</code>")),
@@ -2230,7 +2271,7 @@ def http_json(url, body=None, headers=None, timeout=15):
             return e.code, json.loads(e.read() or b"{}")
         except ValueError:
             return e.code, {}
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+    except (http.client.HTTPException, ValueError, OSError):
         return 0, {}
 
 
@@ -2525,13 +2566,20 @@ def mask(k):
     return "…" + k[-4:] if len(k) > 8 else "…"
 
 
+def valid_model(name):
+    return re.fullmatch(r"(gemini|gemma)-[a-z0-9.\-]{1,60}", name) is not None
+
+
 def ai_model():
     try:
         with db_tx() as conn:
             m = kv_get(conn, "ai_model")
     except Exception:  # noqa: BLE001
         m = None
-    return m or os.environ.get("GEMINI_MODEL", "").strip() or "gemini-flash-latest"
+    for name in (m, os.environ.get("GEMINI_MODEL", "").strip()):
+        if name and valid_model(name):
+            return name
+    return "gemini-flash-latest"
 
 
 def ai_discover(key):
@@ -2707,6 +2755,7 @@ def ai_allowed(sp, uid, lvl):
 
 def ai_system(sp, extra=""):
     persona = (sp["settings"].get("ai_persona") or "").strip()
+    extra = "\nTon adulte et sobre, 2 à 4 phrases, un emoji au maximum." + extra
     return AI_SYSTEM % (sp["title"], short(sp["rules"] or DEFAULT_RULES, 600), ("Consignes du propriétaire : " + persona) if persona else "") + extra
 
 
@@ -3680,6 +3729,9 @@ def handle_state_input(msg, kind, data):
     chat_id = data.get("chat_id")
     if kind in ("aik", "aim"):
         text = (msg.get("text") or "").strip()
+        if kind == "aim" and text.lower() not in ("auto", "-") and not valid_model(text):
+            attempt(tg_delete, msg["chat"]["id"], [msg["message_id"]])
+            return tg_send(OWNER_ID, "⚠️ Ce n'est pas un nom de modèle. Pour une clé, utilise <b>➕ Ajouter une clé</b>. Ici, envoie <code>auto</code> ou /annuler.")
         if kind == "aik":
             try:
                 tg_call("deleteMessage", chat_id=msg["chat"]["id"], message_id=msg["message_id"])
@@ -4237,6 +4289,10 @@ def on_group_message(update, msg, edited):
     if not sp or not sp["active"]:
         return
     st = sp["settings"]
+    if chat.get("title") and chat["title"] != sp["title"]:
+        db_exec_one("UPDATE spaces SET title=%s WHERE chat_id=%s RETURNING chat_id", (chat["title"], chat["id"]))
+        space_forget(chat["id"])
+        sp = space_get(chat["id"], force=True)
     if msg.get("new_chat_members"):
         for u in msg["new_chat_members"]:
             on_join(sp, u)
@@ -4368,6 +4424,8 @@ def process_update(update):
         msg = update.get("message") or update["edited_message"]
         ctype = msg["chat"]["type"]
         if ctype == "private":
+            if send_rules_private(msg):
+                return
             if msg.get("from", {}).get("id") != OWNER_ID or not first_time(uid):
                 return
             return handle_private(msg)
@@ -4443,4 +4501,5 @@ class handler(BaseHTTPRequestHandler):
                     _local.retry = False
         except Exception:
             traceback.print_exc()
+        maybe_run_jobs()
         self._reply(200)
