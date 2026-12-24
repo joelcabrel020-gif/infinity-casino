@@ -15,6 +15,7 @@ import io
 import http.client
 import json
 import socket
+import unicodedata
 import math
 import os
 import random
@@ -1317,16 +1318,7 @@ def on_join_request(ev):
         return decide("declined", False, "anti-raid")
     if level(sp, uid) >= 2:
         return decide("approved", True, "équipe")
-    rules = sp["rules"] or DEFAULT_RULES
-    text = ("🟢 <b>%s</b>\n%s\nSalut %s ! Avant d'entrer, lis les règles de la communauté :\n\n%s\n\n"
-            "👇 Appuie sur le bouton pour confirmer : tu es accepté tout de suite." % (escape(sp["title"]), LINE, uname(user), rules[:1500]))
-    dm = ev.get("user_chat_id") or uid
-    try:
-        m = tg_send(dm, text, kbd([btn("✅ J'accepte les règles et je rejoins", "jr:%d:%d" % (chat["id"], uid))]))
-    except TelegramError:
-        return decide("approved", True, "message privé impossible")
-    with db_tx() as conn:
-        job_add(conn, "jr", {"chat_id": chat["id"], "user_id": uid, "dm": dm, "msg": m["message_id"]}, in_seconds=15 * 60)
+    return decide("approved", True, "automatique")
 
 
 def cb_joinreq(cb, chat_id, uid):
@@ -2251,6 +2243,8 @@ def handle_group_command(msg, sp, lvl, cmd, args):
     msg["_cmd"] = cmd
     try:
         fn(msg, sp, lvl, args)
+        if cmd not in ("ask", "galaxy"):
+            drop_cmd(msg)
     except TelegramError as e:
         say(msg, "❌ " + friendly_error(e), sp=sp)
 
@@ -2789,6 +2783,8 @@ def ai_trigger(sp, msg, text):
 
 
 def ai_group_message(sp, msg, lvl):
+    if game_answer(sp, msg):
+        return
     st = sp["settings"]
     if not st["ai_on"] or not ai_keys() or sp["type"] != "group":
         return
@@ -3270,7 +3266,7 @@ def space_page(sp):
              [btn("👮 Équipe", "pg:%d:team" % c), btn("⚠️ Sanctions", "pg:%d:san" % c)],
              [btn("🔒 Verrous", "pg:%d:lck" % c), btn("🛡️ Protection +", "pg:%d:adv" % c)],
              [btn("🤖 Conversation IA", "pg:%d:ai" % c), btn("🎲 Contenu régulier", "pg:%d:pool" % c)],
-             [btn("🔗 Recrutement", "pg:%d:inv" % c)],
+             [btn("🔗 Recrutement", "pg:%d:inv" % c), btn("🎉 Animations & jeux", "fx:%d" % c)],
              [btn("📢 Annonces", "pg:%d:ann" % c), btn("📊 Stats", "pg:%d:sta" % c)],
              [btn("🧾 Journal", "pg:%d:log:0" % c), btn("💡 Suggestions", "pg:%d:sug" % c)],
              [btn("🔓 Rouvrir" if st["locked"] else "🔒 Fermer le groupe", "lk:%d:%d" % (c, 0 if st["locked"] else 1))],
@@ -4405,6 +4401,10 @@ def on_callback(update, cb):
             return cb_joinreq(cb, int(c), int(u))
         if data.startswith("an:s:"):
             return cb_anime(cb, int(data.split(":")[2]))
+        if data.startswith("x:g:"):
+            return cb_game(cb, int(data.split(":")[2]))
+        if data.startswith("fx:") and cb["from"]["id"] == OWNER_ID:
+            return cb_anim(cb, data.split(":"))
         if data == "x:j":
             return tg_answer(cb["id"], GAMES_POPUP, True)
         if data.startswith("x:c:"):
@@ -4665,6 +4665,7 @@ def extras_tick():
                 if time.time() - last >= st.get("promo_h", 12) * 3600 and db_exec_one(
                         "SELECT 1 AS x FROM activity WHERE chat_id=%s AND last_seen > to_timestamp(%s) LIMIT 1", (cid, last)):
                     promo_send(sp)
+            game_tick(sp)
             if st.get("tips_on", True):
                 send_tip(sp)
             data = kv_one("follow:%d" % cid) or {}
@@ -4804,6 +4805,187 @@ def with_group_button(send):
 tg_call = with_group_button(tg_call)
 tg_upload = with_group_button(tg_upload)
 COMMANDS.update({"astuces": (3, cmd_astuces), "canaux": (3, cmd_canaux)})
+
+
+# ---------- jeux automatiques, classements, réglages privés ----------
+
+GAMES = {"cartes": ("🎴 Cartes à capturer", 1), "perso": ("🕵️ Qui est ce personnage ?", 3), "mots": ("⚡ Mot rapide", 2)}
+WORDS = ("NAKAMA", "SENPAI", "SHINIGAMI", "HOKAGE", "ALCHIMIE", "TITAN", "GRIMOIRE", "KATANA", "BANKAI", "ISEKAI")
+
+
+def simplify(text):
+    t = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().lower()
+    return " ".join(re.findall(r"[a-z0-9]+", t))
+
+
+def random_character():
+    d = anilist(Q_CHAR, {"p": random.randint(1, 500)}, 86400)
+    c = ((((d or {}).get("Page") or {}).get("characters")) or [None])[0]
+    nodes = ((c or {}).get("media") or {}).get("nodes") or []
+    if not c or not nodes or nodes[0].get("isAdult"):
+        return None
+    return {"name": c["name"]["full"], "anime": al_title(nodes[0]["title"]), "photo": c["image"]["large"]}
+
+
+def game_tick(sp):
+    """Lance au plus un jeu par intervalle, seulement si quelqu'un a écrit depuis le précédent."""
+    cid, st = sp["chat_id"], sp["settings"]
+    on = [g for g in GAMES if st.get("game_" + g)]
+    last = kv_one("gamet:%d" % cid, 0)
+    if not on or st.get("locked") or time.time() - last < st.get("game_every", 30) * 60:
+        return
+    if not db_exec_one("SELECT 1 AS x FROM activity WHERE chat_id=%s AND last_seen > to_timestamp(%s) LIMIT 1", (cid, last)):
+        return
+    c = random_character()
+    if not c:
+        return
+    kind, gid, kb = random.choice(on), random.randint(1, 10 ** 9), None
+    state = {"type": kind, "id": gid, "name": c["name"], "exp": time.time() + 600, "answers": []}
+    if kind == "cartes":
+        text = "🎴 <b>Nouvelle carte</b>\n%s\n<i>%s</i>\n\nLe premier qui la capture la garde." % (escape(c["name"]), escape(c["anime"]))
+        kb = kbd([btn("Capturer", "x:g:%d" % gid)])
+    elif kind == "perso":
+        text = "🕵️ <b>Qui est ce personnage ?</b>\nAnimé : <i>%s</i>\n\nÉcris son nom." % escape(c["anime"])
+        full = simplify(c["name"])
+        state["answers"] = [full] + [p for p in full.split() if len(p) >= 3]
+    else:
+        word = random.choice(WORDS)
+        text = "⚡ <b>Mot rapide</b>\nÉcris en premier : <b>%s</b>" % word
+        state["answers"] = [simplify(word)]
+    m = tg_send_photo(cid, c["photo"], text, kb)
+    kv_put("game:%d" % cid, state)
+    kv_put("gamet:%d" % cid, time.time())
+    with db_tx() as conn:
+        job_add(conn, "del", {"chat_id": cid, "ids": [m["message_id"]]}, in_seconds=600)
+
+
+def game_claim(cid, gid):
+    with db_tx() as conn:    # suppression atomique : un seul gagnant
+        r = conn.execute("DELETE FROM kv WHERE key=%s AND value->>'id'=%s RETURNING value", ("game:%d" % cid, str(gid))).fetchone()
+    return r["value"] if r and r["value"]["exp"] > time.time() else None
+
+
+def game_win(sp, user, g):
+    cid, kind, uid = sp["chat_id"], g["type"], str(user["id"])
+    pts = GAMES[kind][1]
+    with db_tx() as conn:
+        key = "score:%s:%d" % (kind, cid)
+        board = kv_get(conn, key, {})
+        e = board.get(uid) or {"p": 0, "s": 0, "k": None}
+        e["s"] = (e["s"] if e["k"] == str(week_id()) else 0) + pts
+        e.update(p=e["p"] + pts, k=str(week_id()), n=user.get("first_name") or "membre")
+        board[uid] = e
+        kv_set(conn, key, board)
+        if kind == "cartes":
+            col = "col:%d:%s" % (cid, uid)
+            kv_set(conn, col, (kv_get(conn, col, []) + [g["name"]])[-200:])
+    notice(sp, cid, "🏆 %s gagne <b>+%d</b> : %s" % (mention(user), pts, escape(g["name"])), ttl=90)
+
+
+def game_answer(sp, msg):
+    text = msg.get("text") or ""
+    if not text or len(text) > 60 or text.startswith("/") or not any(sp["settings"].get("game_" + g) for g in GAMES):
+        return False
+    g = kv_one("game:%d" % sp["chat_id"])
+    if not g or simplify(text) not in g.get("answers", []):
+        return False
+    g = game_claim(sp["chat_id"], g["id"])
+    if g:
+        game_win(sp, msg["from"], g)
+    return bool(g)
+
+
+def cb_game(cb, gid):
+    cid = cb["message"]["chat"]["id"]
+    g = game_claim(cid, gid)
+    if not g:
+        return tg_answer(cb["id"], "Trop tard, cette carte est partie.")
+    tg_answer(cb["id"], "Carte capturée !")
+    game_win(space_get(cid), cb["from"], g)
+
+
+def show_board(msg, sp, kind):
+    board = kv_one("score:%s:%d" % (kind, sp["chat_id"])) or {}
+    wk = str(week_id())
+
+    def lines(field, rows):
+        rows = sorted(rows, key=lambda e: -e[field])[:5]
+        return "\n".join("%d. %s · %d pts" % (i, escape(e["n"]), e[field]) for i, e in enumerate(rows, 1)) or "Personne pour l'instant."
+
+    say(msg, "%s\n%s\n<b>Cette semaine</b>\n%s\n\n<b>Total</b>\n%s" % (
+        GAMES[kind][0], LINE, lines("s", [e for e in board.values() if e["k"] == wk]), lines("p", board.values())), sp=sp, ttl=90)
+
+
+def anim_page(sp):
+    st, c = sp["settings"], sp["chat_id"]
+
+    def sw(key, label, on):
+        return btn("%s %s" % ("🟢" if on else "⚪️", label), "fx:%d:%s" % (c, key))
+
+    link = kv_one("joinlink")
+    rows = [[sw("game_" + g, GAMES[g][0], st.get("game_" + g))] for g in GAMES]
+    rows += [[btn("⏱ Un jeu toutes les %d min" % st.get("game_every", 30), "fx:%d:every" % c)],
+             [sw("bavard_on", "Mode bavard", st.get("bavard_on"))],
+             [sw("promo_on", "Promo des canaux", st.get("promo_on")), btn("👁 Tester", "fx:%d:test" % c)],
+             [sw("tips_on", "Rappels des jeux", st.get("tips_on", True))],
+             [sw("canaux", "Bouton groupe sous les posts", link != "off")],
+             [btn("⬅️ Retour", "sp:%d" % c)]]
+    return header(sp) + "🎉 <b>Animations et jeux</b>\nTouche un bouton pour activer ou désactiver.", kbd(*rows)
+
+
+def cb_anim(cb, p):
+    c, what, note = int(p[1]), p[2] if len(p) > 2 else "", None
+    sp = space_get(c, force=True)
+    st = sp["settings"]
+    if what == "every":
+        steps = (15, 30, 60, 180)
+        cur = st.get("game_every", 30)
+        space_set(c, game_every=steps[(steps.index(cur) + 1) % 4] if cur in steps else 30)
+    elif what == "canaux":
+        if kv_one("joinlink") == "off":
+            try:
+                kv_put("joinlink", tg_call("createChatInviteLink", chat_id=c, name="canaux")["invite_link"])
+            except TelegramError:
+                note = "Donne-moi le droit d'inviter des membres."
+        else:
+            kv_put("joinlink", "off")
+    elif what == "test":
+        if st.get("links"):
+            promo_send(sp)
+            note = "Promo envoyée dans le groupe."
+        else:
+            note = "Ajoute d'abord les liens VOSTFR et VF dans l'accueil."
+    elif what:
+        space_set(c, **{what: not st.get(what, what == "tips_on")})
+        if what == "bavard_on" and not st["ai_on"]:
+            note = "Active aussi la Conversation IA."
+    tg_answer(cb["id"], note, bool(note))
+    panel_show(cb, *anim_page(space_get(c, force=True)))
+
+
+def cmd_nouveautes(msg, sp, lvl, args):
+    say(msg, "✨ <b>Les jeux</b>\nIls apparaissent tout seuls quand le groupe est actif.\n\n/collection · tes cartes\n"
+             "/topcartes · /topperso · /topmots\n/duel · vote entre deux animés\n/suivre titre · alerte d'épisode", sp=sp, ttl=60)
+
+
+MENU_MEMBERS = (
+    "rules:Lire les règles|ask:Poser une question à Galaxy|collection:Tes cartes|topcartes:Classement des cartes|"
+    "topperso:Classement des personnages|topmots:Classement du mot rapide|duel:Voter entre deux animés|"
+    "suivre:Alerte pour un animé|suivis:Tes alertes|report:Signaler un message|nouveautes:Découvrir les jeux")
+MENU_ADMINS = (
+    "moderation:Aide modération|warn:Avertir|unwarn:Retirer un avertissement|mute:Rendre muet|unmute:Rendre la parole|"
+    "kick:Expulser|ban:Bannir|unban:Débannir|del:Supprimer un message|purge:Supprimer jusqu'ici|lock:Verrouiller|"
+    "unlock:Déverrouiller|pin:Épingler|unpin:Désépingler|tous:Appeler tout le monde")
+MENU_VERSION = 2
+GAMES_POPUP = "Les jeux arrivent tout seuls dans le groupe.\n/collection : tes cartes\n/topcartes /topperso /topmots\n/duel : vote"
+TIPS = ("🏆 Envie de voir qui mène ? /topcartes, /topperso ou /topmots.", "⚔️ Lance /duel et départagez deux animés.",
+        "🔔 /suivre suivi du nom d'un animé : sois prévenu à chaque épisode.", "🤖 Une question ? /ask suivi de ta question.")
+COMMANDS.update({"topcartes": (1, lambda m, sp, lvl, a: show_board(m, sp, "cartes")),
+                 "topperso": (1, lambda m, sp, lvl, a: show_board(m, sp, "perso")),
+                 "topmots": (1, lambda m, sp, lvl, a: show_board(m, sp, "mots")),
+                 "nouveautes": (1, cmd_nouveautes)})
+for _c in ("promo", "bavard", "astuces", "canaux", "carte", "antispam", "antilink", "welcome"):
+    COMMANDS.pop(_c, None)
 
 
 class handler(BaseHTTPRequestHandler):
