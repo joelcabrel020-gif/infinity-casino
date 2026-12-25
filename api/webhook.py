@@ -4329,11 +4329,11 @@ def on_group_message(update, msg, edited):
         return maybe_run_jobs()
     lvl = level(sp, user["id"])
     if lvl >= 2:
-        if not edited and text and not (text.startswith("#") and note_trigger(sp, msg, text)):
+        if not edited and (text or msg.get("sticker")) and not (text.startswith("#") and note_trigger(sp, msg, text)):
             ai_group_message(sp, msg, lvl)
         return maybe_run_jobs()
     violated = moderate(sp, msg, edited)
-    if not violated and not edited and text:
+    if not violated and not edited and (text or msg.get("sticker")):
         if not (text.startswith("#") and note_trigger(sp, msg, text)):
             ai_group_message(sp, msg, lvl)
     maybe_run_jobs()
@@ -5347,6 +5347,39 @@ def bavard(sp, msg, text):
     _bavard(sp, msg, text)
     if _mood[0] and sp["settings"].get("stk_on", True):
         send_sticker(sp["chat_id"], _mood[0])
+
+
+# ---------- autocollants : plus rares, et réponses aux autocollants ----------
+
+_send_sticker, _ai_group_message = send_sticker, ai_group_message
+
+
+def send_sticker(chat_id, mood):
+    """Environ une réponse sur quatre, jamais deux de suite."""
+    key = "stkg:%s" % chat_id
+    ok = not kv_one(key) and random.random() < 0.33
+    kv_put(key, ok)
+    if ok:
+        _send_sticker(chat_id, mood)
+
+
+def ai_group_message(sp, msg, lvl):
+    sticker, rep = msg.get("sticker"), msg.get("reply_to_message") or {}
+    to_bot = (rep.get("from") or {}).get("id") == tg_me().get("id") and (
+        bool(rep.get("sticker")) or (rep.get("text") or "").startswith(AI_MARK))
+    if to_bot and (sticker or (rep.get("sticker") and msg.get("text"))):
+        if not sp["settings"]["ai_on"] or not ai_keys() or sp["type"] != "group":
+            return
+        uid = msg["from"]["id"]
+        ok, why = ai_allowed(sp, uid, lvl)
+        if not ok:
+            if why:
+                tg_send(sp["chat_id"], why, reply_to=msg["message_id"])
+            return
+        said = msg.get("text") or "[il répond à ton message avec un autocollant %s ; réagis en quelques mots]" % (sticker.get("emoji") or "")
+        return ai_reply(sp["chat_id"], msg, ai_system(sp), said, uid)
+    if not sticker:
+        return _ai_group_message(sp, msg, lvl)
 
 
 class handler(BaseHTTPRequestHandler):
