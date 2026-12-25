@@ -1237,6 +1237,8 @@ def suspicious_name(user):
 
 
 def on_join(sp, user, source=None):
+    if sp["settings"].get("anim_only"):
+        return
     st = sp["settings"]
     if user.get("is_bot") or sp["type"] != "group":
         return
@@ -1283,6 +1285,8 @@ def on_join(sp, user, source=None):
 
 
 def on_leave(sp, user):
+    if sp["settings"].get("anim_only"):
+        return
     with db_tx() as conn:
         tracked = conn.execute("DELETE FROM members WHERE chat_id=%s AND user_id=%s RETURNING user_id", (sp["chat_id"], user["id"])).fetchone()
     if tracked and sp["settings"]["goodbye"] and not user.get("is_bot") and sp["type"] == "group":
@@ -3532,7 +3536,7 @@ def page_pool(sp):
             [btn("➕ Ajouter des messages", "ed:%d:poola" % c), btn("📥 Idées prêtes", "pd:%d" % c)],
             [btn("%s Sondage hebdo AniList (lundi 18 h)" % onoff(st["wpoll_on"]), "wp:%d:%d" % (c, 0 if st["wpoll_on"] else 1))],
             [btn("🎲 Publier un message maintenant", "pn:%d" % c)],
-            [btn("🗑 Tout effacer", "pc:%d" % c)], back_row(c)]
+            [btn("🗑 Tout effacer", "pc:%d" % c)], *theme_rows(sp), back_row(c)]
     return text, kbd(*rows)
 
 
@@ -3662,6 +3666,7 @@ def panel_show(cb, text, kb):
 
 
 STATE_PROMPTS = {
+    "thm": ("Envoie le <b>titre de l'animé</b> de ce groupe (ex. <code>Black Clover</code>), ou <code>-</code> pour tous les animés.", None),
     "wel": ("Envoie le <b>nouveau message d'accueil</b>.\nVariables : {nom} {prenom} {groupe}", "welcome"),
     "rul": ("Envoie les <b>nouvelles règles</b> (plusieurs lignes possibles).", "rules"),
     "gbt": ("Envoie le <b>message de départ</b>. Variables : {nom} {prenom} {groupe}", "goodbye"),
@@ -3689,7 +3694,7 @@ STATE_PROMPTS = {
 }
 STATE_BACK = {"wel": "wel", "rul": "wel", "gbt": "wel", "bwa": "lst", "bwd": "lst", "wla": "lst", "wld": "lst", "bla": "lst", "bld": "lst",
               "fta": "lst", "ftd": "lst", "moda": "team", "modd": "team", "lnk": "wel", "ann": "ann", "sch": "ann",
-              "inva": "inv", "rect": "rec", "recs": "rec", "poola": "pool", "aik": "ai0", "aim": "ai0", "aip": "ai", "logc": "adv"}
+              "inva": "inv", "rect": "rec", "recs": "rec", "poola": "pool", "aik": "ai0", "aim": "ai0", "aip": "ai", "logc": "adv", "thm": "mod"}
 
 
 def start_state(cb, chat_id, kind):
@@ -3724,6 +3729,9 @@ def resolve_user_text(msg):
 
 def handle_state_input(msg, kind, data):
     chat_id = data.get("chat_id")
+    if kind == "thm":
+        state_clear(OWNER_ID)
+        return tg_send(OWNER_ID, set_theme(chat_id, (msg.get("text") or "").strip()), kbd([btn("⬅️ Animations", "fx:%d" % chat_id)]))
     if kind in ("aik", "aim"):
         text = (msg.get("text") or "").strip()
         if kind == "aim" and text.lower() not in ("auto", "-") and not valid_model(text):
@@ -4290,6 +4298,9 @@ def on_group_message(update, msg, edited):
         db_exec_one("UPDATE spaces SET title=%s WHERE chat_id=%s RETURNING chat_id", (chat["title"], chat["id"]))
         space_forget(chat["id"])
         sp = space_get(chat["id"], force=True)
+    if st.get("anim_only"):
+        anim_only_message(sp, msg, edited)
+        return maybe_run_jobs()
     if msg.get("new_chat_members"):
         for u in msg["new_chat_members"]:
             on_join(sp, u)
@@ -4403,6 +4414,8 @@ def on_callback(update, cb):
             return cb_anime(cb, int(data.split(":")[2]))
         if data.startswith("x:g:"):
             return cb_game(cb, int(data.split(":")[2]))
+        if data.startswith("tq:") and cb["from"]["id"] == OWNER_ID:
+            return cb_theme_content(cb, data.split(":"))
         if data.startswith("fx:") and cb["from"]["id"] == OWNER_ID:
             return cb_anim(cb, data.split(":"))
         if data == "x:j":
@@ -4666,6 +4679,7 @@ def extras_tick():
                         "SELECT 1 AS x FROM activity WHERE chat_id=%s AND last_seen > to_timestamp(%s) LIMIT 1", (cid, last)):
                     promo_send(sp)
             game_tick(sp)
+            theme_content_tick(sp)
             if st.get("tips_on", True):
                 send_tip(sp)
             data = kv_one("follow:%d" % cid) or {}
@@ -4818,7 +4832,10 @@ def simplify(text):
     return " ".join(re.findall(r"[a-z0-9]+", t))
 
 
-def random_character():
+def random_character(theme_id=None):
+    if theme_id:
+        pool = theme_characters(theme_id)
+        return random.choice(pool) if pool else None
     d = anilist(Q_CHAR, {"p": random.randint(1, 500)}, 86400)
     c = ((((d or {}).get("Page") or {}).get("characters")) or [None])[0]
     nodes = ((c or {}).get("media") or {}).get("nodes") or []
@@ -4836,7 +4853,7 @@ def game_tick(sp):
         return
     if not db_exec_one("SELECT 1 AS x FROM activity WHERE chat_id=%s AND last_seen > to_timestamp(%s) LIMIT 1", (cid, last)):
         return
-    c = random_character()
+    c = random_character(st.get("theme_id"))
     if not c:
         return
     kind, gid, kb = random.choice(on), random.randint(1, 10 ** 9), None
@@ -4852,7 +4869,7 @@ def game_tick(sp):
         word = random.choice(WORDS)
         text = "⚡ <b>Mot rapide</b>\nÉcris en premier : <b>%s</b>" % word
         state["answers"] = [simplify(word)]
-    m = tg_send_photo(cid, c["photo"], text, kb)
+    m = tg_send_photo(cid, sharp_photo(c["photo"]), text, kb)
     kv_put("game:%d" % cid, state)
     kv_put("gamet:%d" % cid, time.time())
     with db_tx() as conn:
@@ -4924,6 +4941,8 @@ def anim_page(sp):
 
     link = kv_one("joinlink")
     rows = [[sw("game_" + g, GAMES[g][0], st.get("game_" + g))] for g in GAMES]
+    rows += [[sw("anim", "Animation seulement", st.get("anim_only"))],
+             [btn("🎯 Thème : %s" % (st.get("theme_name") or "tous les animés")[:30], "fx:%d:theme" % c)]]
     rows += [[btn("⏱ Un jeu toutes les %d min" % st.get("game_every", 30), "fx:%d:every" % c)],
              [sw("bavard_on", "Mode bavard", st.get("bavard_on"))],
              [sw("promo_on", "Promo des canaux", st.get("promo_on")), btn("👁 Tester", "fx:%d:test" % c)],
@@ -4937,7 +4956,13 @@ def cb_anim(cb, p):
     c, what, note = int(p[1]), p[2] if len(p) > 2 else "", None
     sp = space_get(c, force=True)
     st = sp["settings"]
-    if what == "every":
+    if what == "theme":
+        return start_state(cb, c, "thm")
+    if what == "anim":
+        on = not st.get("anim_only")
+        set_group_menu(c, on)
+        space_set(c, anim_only=on, tips_on=False) if on else space_set(c, anim_only=False)
+    elif what == "every":
         steps = (15, 30, 60, 180)
         cur = st.get("game_every", 30)
         space_set(c, game_every=steps[(steps.index(cur) + 1) % 4] if cur in steps else 30)
@@ -4986,6 +5011,169 @@ COMMANDS.update({"topcartes": (1, lambda m, sp, lvl, a: show_board(m, sp, "carte
                  "nouveautes": (1, cmd_nouveautes)})
 for _c in ("promo", "bavard", "astuces", "canaux", "carte", "antispam", "antilink", "welcome"):
     COMMANDS.pop(_c, None)
+
+
+# ---------- mode animation seule, thème par groupe, images plus nettes ----------
+
+GAME_CMDS = {
+    "nouveautes": "Découvrir les jeux", "collection": "Tes cartes", "topcartes": "Classement des cartes",
+    "topperso": "Classement des personnages", "topmots": "Classement du mot rapide", "duel": "Voter entre deux",
+    "suivre": "Alerte pour un animé", "suivis": "Tes alertes", "nepassuivre": "Retirer une alerte"}
+
+
+def set_group_menu(chat_id, games_only):
+    """Menu « / » propre à ce groupe : uniquement les jeux, membres comme administrateurs."""
+    for scope in ("chat", "chat_administrators"):
+        where = {"type": scope, "chat_id": chat_id}
+        if games_only:
+            tg_call("setMyCommands", scope=where, commands=[{"command": c, "description": d} for c, d in GAME_CMDS.items()])
+        else:
+            tg_call("deleteMyCommands", scope=where)
+
+
+def anim_only_message(sp, msg, edited):
+    """Aucune modération : on ne traite que les jeux."""
+    user = msg.get("from") or {}
+    if edited or msg.get("sender_chat") or not user.get("id") or user.get("is_bot"):
+        return
+    text = msg.get("text") or ""
+    if not text:
+        return
+    activity_touch(sp, user, "")
+    if not text.startswith("/"):
+        game_answer(sp, msg)
+        return
+    cmd, args, bot = split_command(text)
+    if cmd in GAME_CMDS and (not bot or bot == tg_me().get("username", "").lower()):
+        handle_group_command(msg, sp, 1, cmd, args)
+
+
+Q_THEME = ("query($id:Int,$p:Int){Media(id:$id){title{romaji english} "
+           "characters(sort:FAVOURITES_DESC,page:$p,perPage:25){nodes{name{full} image{large}}}}}")
+
+
+def theme_characters(media_id):
+    out = []
+    for page in (1, 2):
+        m = (anilist(Q_THEME, {"id": media_id, "p": page}, 86400) or {}).get("Media") or {}
+        for c in ((m.get("characters") or {}).get("nodes")) or []:
+            out.append({"name": c["name"]["full"], "anime": al_title(m["title"]), "photo": c["image"]["large"]})
+    return [c for c in out if "default" not in c["photo"]]
+
+
+def sharp_photo(url):
+    """AniList ne fournit que de petites images : on les agrandit et on accentue les contours."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=8) as r:
+            img = Image.open(io.BytesIO(r.read())).convert("RGB")
+        k = 900 / img.width
+        if k > 1:
+            img = img.resize((900, round(img.height * k)), Image.LANCZOS)
+        img = img.filter(ImageFilter.UnsharpMask(radius=2, percent=90, threshold=2))
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=92)
+        return buf.getvalue()
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+        return url
+
+
+def set_theme(chat_id, text):
+    if text == "-":
+        space_set(chat_id, theme_id=None, theme_name=None)
+        return "🎯 Thème retiré : les jeux utilisent tous les animés."
+    m = al_search(text) if text else None
+    if not m or not theme_characters(m["id"]):
+        return "Je n'ai pas trouvé de personnages pour ce titre sur AniList."
+    space_set(chat_id, theme_id=m["id"], theme_name=al_title(m["title"]))
+    return "🎯 Thème du groupe : <b>%s</b>" % escape(al_title(m["title"]))
+
+
+def themed_duel(msg, sp, lvl, args):
+    media_id, cid = sp["settings"].get("theme_id"), sp["chat_id"]
+    if not media_id:
+        return cmd_duel(msg, sp, lvl, args)
+    chars = theme_characters(media_id)
+    if len(chars) < 2 or time.time() - kv_one("duel:%d" % cid, 0) < 600:
+        return say(msg, "⏳ Un duel toutes les 10 minutes.", sp=sp, ttl=8)
+    kv_put("duel:%d" % cid, time.time())
+    tg_call("sendPoll", chat_id=cid, question="⚔️ Qui gagne ?", is_anonymous=False,
+            options=[{"text": c["name"][:100]} for c in random.sample(chars, 2)])
+
+
+COMMANDS["duel"] = (1, themed_duel)
+
+
+# ---------- sondages et quiz selon le thème ----------
+
+TQ_EVERY = (180, 360, 720, 1440)
+TQ_QUESTIONS = ("Qui est ton personnage préféré ?", "Qui est le plus fort ?", "Qui voudrais-tu dans ton équipe ?",
+                "Avec qui partirais-tu en mission ?")
+
+
+def four_characters(theme_id):
+    if theme_id:
+        pool = theme_characters(theme_id)
+    else:
+        pool = [c for c in (random_character() for _ in range(6)) if c]
+    pool = list({c["name"]: c for c in pool}.values())
+    return random.sample(pool, 4) if len(pool) >= 4 else None
+
+
+def send_theme_poll(sp, quiz):
+    cid = sp["chat_id"]
+    chars = four_characters(sp["settings"].get("theme_id"))
+    if not chars:
+        return False
+    params = {"chat_id": cid, "is_anonymous": False, "options": [{"text": c["name"][:100]} for c in chars]}
+    if quiz:
+        good = random.randrange(4)
+        tg_send_photo(cid, sharp_photo(chars[good]["photo"]), "❓ <b>Quiz</b> : regarde bien ce personnage.", None)
+        params.update(type="quiz", correct_option_id=good, question="❓ Comment s'appelle ce personnage ?")
+    else:
+        params["question"] = "📊 " + random.choice(TQ_QUESTIONS)
+    tg_call("sendPoll", **params)
+    return True
+
+
+def theme_content_tick(sp):
+    cid, st = sp["chat_id"], sp["settings"]
+    kinds = [q for q, key in ((False, "tpoll_on"), (True, "tquiz_on")) if st.get(key)]
+    last = kv_one("tq:%d" % cid) or {}
+    if not kinds or st.get("locked") or time.time() - last.get("at", 0) < st.get("tq_every", 360) * 60:
+        return
+    if not db_exec_one("SELECT 1 AS x FROM activity WHERE chat_id=%s AND last_seen > to_timestamp(%s) LIMIT 1", (cid, last.get("at", 0))):
+        return
+    n = last.get("n", 0)
+    if send_theme_poll(sp, kinds[n % len(kinds)]):    # alterne sondage et quiz
+        kv_put("tq:%d" % cid, {"at": time.time(), "n": n + 1})
+
+
+def theme_rows(sp):
+    st, c = sp["settings"], sp["chat_id"]
+    return [[btn("%s Sondages du thème" % onoff(st.get("tpoll_on")), "tq:%d:tpoll_on" % c),
+             btn("%s Quiz du thème" % onoff(st.get("tquiz_on")), "tq:%d:tquiz_on" % c)],
+            [btn("⏱ Toutes les %s" % human_minutes(st.get("tq_every", 360)), "tq:%d:every" % c)],
+            [btn("📊 Sondage maintenant", "tq:%d:poll" % c), btn("❓ Quiz maintenant", "tq:%d:quiz" % c)],
+            [btn("🎯 Thème : %s" % (st.get("theme_name") or "tous les animés")[:30], "fx:%d:theme" % c)]]
+
+
+def cb_theme_content(cb, p):
+    c, what, note = int(p[1]), p[2], None
+    sp = space_get(c, force=True)
+    st = sp["settings"]
+    if what in ("tpoll_on", "tquiz_on"):
+        space_set(c, **{what: not st.get(what)})
+    elif what == "every":
+        cur = st.get("tq_every", 360)
+        space_set(c, tq_every=TQ_EVERY[(TQ_EVERY.index(cur) + 1) % 4] if cur in TQ_EVERY else 360)
+    else:
+        try:
+            note = "Publié dans le groupe." if send_theme_poll(sp, what == "quiz") else "Pas assez de personnages pour ce thème."
+        except TelegramError as e:
+            note = friendly_error(e)[:180]
+    tg_answer(cb["id"], note, bool(note))
+    panel_show(cb, *page_pool(space_get(c, force=True)))
 
 
 class handler(BaseHTTPRequestHandler):
